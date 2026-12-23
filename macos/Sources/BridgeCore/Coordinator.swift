@@ -10,7 +10,7 @@ import Observation
     public private(set) var proposed: Binding?
     public private(set) var delivery: Delivery = .waiting
     public private(set) var retryIn: Int?
-    public private(set) var discoveryDenied = false
+    public private(set) var clipboardDenied = false
 
     private let link: any PhoneLink
     private let source: any TextSource
@@ -58,8 +58,6 @@ import Observation
     public func search() {
         guard !sleeping, !terminating, binding?.autoSync != false else { return }
         reset()
-        discoveryDenied = false
-        lastEndpoint = nil
         state = .searching
         observeCandidates()
         schedule(seconds: 8) { model in
@@ -79,16 +77,19 @@ import Observation
             for await list in stream {
                 guard let self, self.generation == stamp else { return }
                 if self.state == .searching { self.candidates = list }
-                if let target = self.binding?.deviceID,
-                   let item = list.first(where: { $0.hint == target && $0.endpoint != self.lastEndpoint }) {
-                    self.choose(item.endpoint)
-                    return
-                }
+                guard let target = self.binding?.deviceID else { continue }
+                let matches = list.filter { $0.hint == target }
+                guard let item = matches.first else { continue }
+                // Multiple interfaces advertising one serial must not alternate
+                // between failed addresses in a tight reconnect loop.
+                if self.state == .interrupted,
+                   matches.count != 1 || item.endpoint == self.lastEndpoint { continue }
+                self.choose(item.endpoint)
+                return
             }
             guard !Task.isCancelled, let issue = await link.discoveryProblem(),
                   let self, self.generation == stamp else { return }
             if self.state == .interrupted && Self.canRetry(issue) { return }
-            self.discoveryDenied = issue == .permission
             self.fail(issue)
         }
     }
@@ -99,7 +100,6 @@ import Observation
         reset()
         state = .connecting
         lastEndpoint = endpoint
-        discoveryDenied = false
         let stamp = generation, expected = binding?.deviceID, priorClose = closing
         operation = Task { [weak self, link] in
             await priorClose?.value
@@ -271,7 +271,7 @@ import Observation
         case .skipped(let count, let reason):
             changeCount = count
             delivery = .skipped(reason)
-        case .denied: fail(.permission)
+        case .denied: fail(.permission, readingClipboard: true)
         case .text(let count, let value):
             changeCount = count
             guard !value.isEmpty else { delivery = .skipped(.empty); return }
@@ -314,15 +314,18 @@ import Observation
         [.notFound, .timeout, .network, .write].contains(problem)
     }
 
-    private func fail(_ problem: Problem) {
+    private func fail(_ problem: Problem, readingClipboard: Bool = false) {
         let uncertain = sender != nil
+        let failedEndpoint = lastEndpoint
         reset()
+        clipboardDenied = readingClipboard
         if uncertain { delivery = .unknown }
         guard binding?.autoSync == true, Self.canRetry(problem) else {
             state = .blocked(problem)
             return
         }
         state = .interrupted
+        lastEndpoint = failedEndpoint
         let delay = [2, 5, 15, 30][min(failures, 3)]
         failures += 1
         retryIn = delay
@@ -352,6 +355,7 @@ import Observation
 
     private func reset() {
         generation = UUID()
+        clipboardDenied = false
         stopReading()
         timer?.cancel()
         monitor?.cancel()
@@ -359,6 +363,7 @@ import Observation
         previous?.cancel()
         operation = nil
         retryIn = nil
+        lastEndpoint = nil
         proposed = nil
         candidates = []
         let old = session

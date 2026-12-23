@@ -192,6 +192,7 @@ struct CoordinatorTests {
         source.sample = .denied
         m.poll()
         #expect(m.state == .blocked(.permission))
+        #expect(m.clipboardDenied)
         #expect(m.retryIn == nil)
         await link.reply()
         let reads = source.reads
@@ -267,7 +268,7 @@ struct CoordinatorTests {
         m.sleep()
         m.wake()
         try await until { m.state == .blocked(.permission) }
-        #expect(m.discoveryDenied)
+        #expect(!m.clipboardDenied)
         #expect(m.retryIn == nil)
         #expect(source.reads == 0)
         await m.quit()
