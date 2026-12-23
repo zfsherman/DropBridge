@@ -194,6 +194,10 @@ struct CoordinatorTests {
         #expect(m.state == .blocked(.permission))
         #expect(m.clipboardDenied)
         #expect(m.retryIn == nil)
+        m.sleep()
+        m.wake()
+        #expect(m.state == .blocked(.permission))
+        #expect(m.clipboardDenied)
         await link.reply()
         let reads = source.reads
         source.copy("private")

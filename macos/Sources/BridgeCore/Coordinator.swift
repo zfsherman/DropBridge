@@ -209,8 +209,10 @@ import Observation
 
     public func sleep() {
         sleeping = true
-        reset()
+        // A blocked session is already stopped. Preserve the permission prompt
+        // the user needs to resolve across sleep and wake.
         if case .blocked = state { return }
+        reset()
         state = .asleep
     }
 
