@@ -26,33 +26,22 @@ extension NSPasteboard: PasteboardReading {
 @MainActor final class PasteboardSource: TextSource {
     // Don't even request the general pasteboard until the first verified session.
     private lazy var board: any PasteboardReading = NSPasteboard.general
-    private(set) var accessDenied = false
 
     init(pasteboard: (any PasteboardReading)? = nil) {
         if let pasteboard { board = pasteboard }
     }
 
-    func resetDenial() {
-        accessDenied = false
-    }
-
     func baseline() -> Int { board.changeCount }
 
     func snapshot(ifChangedSince count: Int) -> Sample {
-        guard board.canReadInBackground else { return deny() }
+        guard board.canReadInBackground else { return .denied }
         let version = board.changeCount
         guard version != count else { return .unchanged }
         let sample = read(version: version)
         // Either the privacy prompt or a lazy data provider can re-enter AppKit.
-        guard board.canReadInBackground else { return deny() }
+        guard board.canReadInBackground else { return .denied }
         guard board.changeCount == version else { return .changedDuringRead }
-        if sample == .denied { return deny() }
         return sample
-    }
-
-    private func deny() -> Sample {
-        accessDenied = true
-        return .denied
     }
 
     private static let sensitive: Set<String> = [

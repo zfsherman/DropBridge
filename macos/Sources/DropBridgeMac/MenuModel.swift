@@ -10,7 +10,6 @@ import Observation
     }
 
     let coordinator: Coordinator
-    private let source: PasteboardSource
     private let defaults: UserDefaults
     private var path: [Page] = []
     var page: Page { path.last ?? .home }
@@ -22,9 +21,8 @@ import Observation
     private(set) var validationError: String?
     private(set) var pairing = false
 
-    init(coordinator: Coordinator, source: PasteboardSource, defaults: UserDefaults = .standard) {
+    init(coordinator: Coordinator, defaults: UserDefaults = .standard) {
         self.coordinator = coordinator
-        self.source = source
         self.defaults = defaults
     }
 
@@ -54,7 +52,6 @@ import Observation
         validationError = nil
         code = ""
         pairing = false
-        source.resetDenial()
     }
 
     func search() {
@@ -99,7 +96,6 @@ import Observation
     }
 
     func setAutoSync(_ enabled: Bool) {
-        source.resetDenial()
         pairing = false
         coordinator.setAutoSync(enabled)
         if coordinator.binding == nil { home() }
@@ -143,6 +139,6 @@ import Observation
     }
 
     var clipboardDenied: Bool {
-        coordinator.state == .blocked(.permission) && source.accessDenied
+        coordinator.state == .blocked(.permission) && coordinator.clipboardDenied
     }
 }

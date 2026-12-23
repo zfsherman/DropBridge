@@ -23,7 +23,7 @@ struct MenuTests {
         let source = PasteboardSource(pasteboard: board)
         let coordinator = Coordinator(link: transport ?? link, source: source, store: store, automaticTimers: false)
         coordinator.launch()
-        return MenuModel(coordinator: coordinator, source: source, defaults: defaults)
+        return MenuModel(coordinator: coordinator, defaults: defaults)
     }
 
     private func until(_ condition: () -> Bool) async throws {
@@ -197,6 +197,22 @@ struct MenuTests {
         try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: home) }
         #expect(MenuController.defaultADBDirectory(home: home)?.path == tools.path)
+    }
+
+    @Test func networkDenialAfterClipboardDenialUsesCurrentRecovery() async throws {
+        let model = menu()
+        model.choose(TestLink.endpoint)
+        try await until { model.coordinator.state == .confirming }
+        model.confirm(autoSync: true)
+        board.canReadInBackground = false
+        model.coordinator.poll()
+        #expect(model.clipboardDenied)
+        await link.denyDiscovery()
+        model.coordinator.retry()
+        try await until { model.coordinator.state == .blocked(.permission) }
+        #expect(!model.clipboardDenied)
+        #expect(Recovery(.permission, clipboardDenied: model.clipboardDenied).title.contains("网络"))
+        await model.coordinator.quit()
     }
 
     @Test func adbPathRequiresExecutableAndCanBeReset() throws {

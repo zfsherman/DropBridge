@@ -115,12 +115,12 @@ struct PasteboardTests {
         probe.canReadInBackground = false
         #expect(source.snapshot(ifChangedSince: 0) == .denied)
         #expect(probe.reads == 0)
-        #expect(source.accessDenied)
         probe.canReadInBackground = true
-        source.resetDenial()
-        #expect(!source.accessDenied)
         #expect(source.snapshot(ifChangedSince: 0) == .denied)
         #expect(probe.reads == 1)
+        probe.items = [item("restored")]
+        #expect(source.snapshot(ifChangedSince: 0) == .text(count: 1, value: "restored"))
+        #expect(probe.reads == 2)
     }
 
     @Test func privacyChangeDuringAccessDiscardsTheSample() {

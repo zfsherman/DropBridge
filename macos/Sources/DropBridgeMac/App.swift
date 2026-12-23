@@ -8,7 +8,7 @@ struct DropBridgeMain {
         app.setActivationPolicy(.accessory)
         let source = PasteboardSource()
         let coordinator = Coordinator(link: WirelessLink(), source: source, store: FileBindingStore())
-        let controller = MenuController(model: MenuModel(coordinator: coordinator, source: source))
+        let controller = MenuController(model: MenuModel(coordinator: coordinator))
         app.delegate = controller
         withExtendedLifetime(controller) { app.run() }
     }
