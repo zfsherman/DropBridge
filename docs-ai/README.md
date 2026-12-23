@@ -16,4 +16,4 @@
 
 | 编号 | 条目 | 日期 | 摘要 |
 | --- | --- | --- | --- |
-| 001 | [电脑与 Android 剪贴板互传](001-android-clipboard/000-plan.md) | 2026-12-23 | 已批准实施。Mac 菜单栏向 Pixel 6 无线同步新文本，按设备记住开关。已通过拔线实验，尚未集成。[设计规范](../DESIGN.md) · [网页备选](001-android-clipboard/web-alternative.md) |
+| 001 | [电脑与 Android 剪贴板互传](001-android-clipboard/000-plan.md) | 2026-12-23 | 已本地交付。Mac 菜单栏向 Pixel 6 无线同步新文本，按设备记住开关。拔线集成与正式应用均已验证，部分验收待补。[实施记录](001-android-clipboard/001-action.md) · [使用说明](../macos/README.md) · [设计规范](../DESIGN.md) · [网页备选](001-android-clipboard/web-alternative.md) |
