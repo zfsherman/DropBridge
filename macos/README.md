@@ -1,0 +1,42 @@
+# DropBridge 菜单栏剪贴板
+
+首版面向 Apple Silicon Mac（macOS 14 起）和 Pixel 6（Android 17）。在可信 Wi-Fi 下，Mac 把新复制的单项纯文本发送到你选中的手机，粘贴由你在手机上完成。手机无需安装 APK。应用不支持 USB 回退、反向同步或剪贴板历史。
+
+## 本机构建
+
+在仓库根目录运行。需要已有的 Swift 6 与 macOS SDK、JDK 17 或更高版本、Android SDK Platform 36 和 Build Tools 36.0.0。脚本不会下载或升级工具，也不连接设备。
+
+```sh
+set -eu
+swift test --package-path macos
+bash macos/scripts/test-agent.sh
+bash macos/scripts/package.sh
+codesign --verify --deep --strict --verbose=2 output/macos/DropBridge.app
+```
+
+- `test-agent.sh` 在临时目录编译正式助手，用主机 JVM 和模拟设备验证协议、锁屏、心跳和写入确认，并检查 SDK 桩环境中的初始化失败输出。它不操作系统剪贴板，不能验证手机的系统服务。
+- `package.sh` 构建 Swift Release 和 Android DEX，用仓库的 `resources/icon.png` 生成图标，检查入口与摘要并进行本机临时签名。成功后替换 `output/macos/DropBridge.app`。此包仅供本机验证，未经发布签名或公证。
+- 只构建助手可用 `bash macos/scripts/build-agent.sh`，产物位于 `output/macos/agent/`。打包时会从源码重新构建。应用读取 `Contents/Resources/ClipboardAgent.jar` 和同目录的 `ClipboardAgent.jar.sha256`，摘要为单行 64 位小写十六进制，末尾有一个 LF。直接运行 SwiftPM 裸可执行文件缺少这些资源。
+
+工具路径可按本机环境覆盖。
+
+| 环境变量 | 默认值或查找顺序 |
+| --- | --- |
+| `JAVA_HOME` | 已设置的路径 → Android Studio 自带的 `/Applications/Android Studio.app/Contents/jbr/Contents/Home` → 系统 `java_home -v '17+'` |
+| `ANDROID_HOME` | 已设置的路径 → `ANDROID_SDK_ROOT` → `~/Library/Android/sdk` |
+| `ANDROID_PLATFORM` | `android-36`，对应 SDK 的 `platforms/` 子目录 |
+| `ANDROID_BUILD_TOOLS` | `36.0.0`，对应 SDK 的 `build-tools/` 子目录，包含 `d8` 和 `dexdump` |
+
+## 连接与暂停
+
+1. 打开 `output/macos/DropBridge.app`，从菜单栏进入连接流程。运行时需要现有的 Android Platform Tools，找不到时可选择已安装的 `adb`。按系统提示允许本地网络和剪贴板访问。
+2. 在可信 Wi-Fi 上打开 Pixel 6 的无线调试。应用通过 Bonjour 查找 `_adb-tls-connect._tcp`，也可输入手机显示的连接地址。初次授权时，在手机打开「使用配对码配对设备」，输入弹窗中的配对地址与六位码。配对端口与连接端口各自独立。
+3. 确认目标设备，选择开启同步或只记住设备。开关按设备保存。开启后，等手机解锁、通道就绪，再在 Mac 复制新文本。关闭或断线期间的内容不会补发，重新连接后需要再复制一次。
+
+同步会覆盖手机剪贴板。只接受非空的单项纯文本表示，保留空白与换行，UTF-8 最多 64 KiB。来源没有标记的密码和验证码也可能发送。手机助手按 [Android 的敏感预览规则](https://developer.android.com/develop/ui/views/touch-and-input/copy-paste) 设置标记，无法阻止其他获准应用读取内容。关闭同步时已在途的一条仍可能写入。无线调试授权范围较广，如要撤销授权，请在手机无线调试设置中移除这台 Mac。
+
+## 助手边界
+
+Mac 核对目标和随包摘要后，通过已授权的无线调试连接运行只读临时 DEX。入口为无包名、无参数的 `ClipboardAgent`。标准输入输出按 [执行契约](../docs-ai/001-android-clipboard/000-plan.md#执行契约补充2026-12-23) 交换 ASCII 行。助手按秒和锁定状态变化上报状态，写入前复查屏幕与锁定状态，仅在本次随机标签和文本均匹配时确认成功。标准输入 EOF 或 `QUIT` 结束进程，远端临时目录由 Mac 端按登记记录清理。
+
+`ShellContext.java` 依赖目标系统的内部接口。初始化失败会返回 `ERROR INCOMPATIBLE`，不安装应用、不修改系统设置。构建使用 [D8](https://developer.android.com/tools/d8) 的 `--min-api 29`，运行兼容性只按指定机型和系统验证。设备升级后需重测启动、锁屏、写入、断开和清理。
