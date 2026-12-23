@@ -39,8 +39,12 @@ actor TestLink: PhoneLink {
     func releaseConnection() { delay = false; gate?.resume(); gate = nil }
     var target = "phone"
     func changeTarget() { target = "other" }
+    private var problem: Problem?
+    func denyDiscovery() { problem = .permission }
+    func discoveryProblem() async -> Problem? { problem }
     func discover() -> AsyncStream<[Candidate]> {
-        AsyncStream {
+        if problem != nil { return AsyncStream { $0.finish() } }
+        return AsyncStream {
             $0.yield([Candidate(endpoint: Self.endpoint, label: "Pixel 6", hint: "phone")])
             $0.finish()
         }

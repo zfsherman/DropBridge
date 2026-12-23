@@ -125,6 +125,7 @@ public enum Sample: Equatable, Sendable {
 
 public protocol PhoneLink: Sendable {
     func discover() async -> AsyncStream<[Candidate]>
+    func discoveryProblem() async -> Problem?
     func pair(_ request: PairRequest) async throws
     func connect(_ endpoint: Endpoint, expectedID: String?) async throws -> Session
     /// Return only a validated OK acknowledgement. Enforce a 3-second limit.
@@ -139,4 +140,9 @@ public protocol PhoneLink: Sendable {
     func retry()
     func forget()
     func quit() async
+}
+
+
+public extension PhoneLink {
+    func discoveryProblem() async -> Problem? { nil }
 }

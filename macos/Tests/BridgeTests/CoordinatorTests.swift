@@ -154,6 +154,18 @@ struct CoordinatorTests {
         #expect(try store.load()?.autoSync == false)
     }
 
+    @Test func deniedDiscoveryIsNotRetried() async throws {
+        let m = try await connected()
+        await link.denyDiscovery()
+        m.sleep()
+        m.wake()
+        try await until { m.state == .blocked(.permission) }
+        #expect(m.discoveryDenied)
+        #expect(m.retryIn == nil)
+        #expect(source.reads == 0)
+        await m.quit()
+    }
+
     @Test func privateBindingFileAndCorruptInput() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }

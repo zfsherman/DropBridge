@@ -10,6 +10,7 @@ import Observation
     public private(set) var proposed: Binding?
     public private(set) var delivery: Delivery = .waiting
     public private(set) var retryIn: Int?
+    public private(set) var discoveryDenied = false
 
     private let link: any PhoneLink
     private let source: any TextSource
@@ -56,6 +57,7 @@ import Observation
     public func search() {
         guard !sleeping, !terminating, binding?.autoSync != false else { return }
         reset()
+        discoveryDenied = false
         state = .searching
         let stamp = generation
         let priorClose = closing
@@ -72,6 +74,10 @@ import Observation
                     return
                 }
             }
+            guard !Task.isCancelled, let issue = await link.discoveryProblem(),
+                  let self, self.generation == stamp else { return }
+            self.discoveryDenied = issue == .permission
+            self.fail(issue)
         }
         schedule(seconds: 8) { model in
             if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
@@ -83,6 +89,7 @@ import Observation
         guard !terminating, !sleeping, binding?.autoSync != false else { return }
         reset()
         state = .connecting
+        discoveryDenied = false
         let stamp = generation, expected = binding?.deviceID, priorClose = closing
         operation = Task { [weak self, link] in
             await priorClose?.value
