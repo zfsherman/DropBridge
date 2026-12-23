@@ -6,6 +6,7 @@ import SwiftUI
 @MainActor final class MenuController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private let model: MenuModel
     private let popover = NSPopover()
+    private var outsideClickMonitor: Any?
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var adbPicker: NSOpenPanel?
     private var sharePicker: NSOpenPanel?
@@ -30,7 +31,7 @@ import SwiftUI
         let panel = ConnectionView(model: model, icon: appIcon, chooseADB: { [weak self] in
             self?.chooseADB()
         }, close: { [weak self] in
-            self?.popover.performClose(nil)
+            self?.dismissPanel()
         }, resize: { [weak self] size in
             guard let self, popover.contentSize != size else { return }
             popover.contentSize = size
@@ -94,8 +95,27 @@ import SwiftUI
     }
 
     @objc private func togglePanel() {
-        if popover.isShown { popover.performClose(nil) }
+        if popover.isShown { dismissPanel() }
         else { showPanel() }
+    }
+
+    func popoverDidShow(_ notification: Notification) {
+        // A menu bar popover can be key while another app is already active.
+        // In that case a click there won't cause another deactivation here.
+        guard outsideClickMonitor == nil else { return }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            self?.dismissPanel()
+        }
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        dismissPanel()
+    }
+
+    private func dismissPanel() {
+        if popover.isShown { popover.performClose(nil) }
     }
 
     private func showPanel() {
@@ -203,6 +223,10 @@ import SwiftUI
     }
 
     func popoverDidClose(_ notification: Notification) {
+        if let outsideClickMonitor {
+            NSEvent.removeMonitor(outsideClickMonitor)
+            self.outsideClickMonitor = nil
+        }
         model.clearSensitiveInput()
         if model.quickShare.transfer?.phase == .offer { refreshAlert() }
     }
