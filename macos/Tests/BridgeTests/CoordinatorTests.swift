@@ -103,6 +103,23 @@ struct CoordinatorTests {
         await m.quit()
     }
 
+    @Test func newPortWakesBackoffWithoutReplayingOfflineCopy() async throws {
+        let m = try await connected()
+        await link.rotatePort()
+        source.copy("before reconnection")
+        await link.signal(.disconnected(.network))
+        try await until { await link.endpoints.count == 2 && m.state == .ready }
+        let ports = await link.endpoints.map(\.port)
+        #expect(ports == [35_000, 35_001])
+        #expect(m.retryIn == nil)
+        m.poll()
+        source.copy("fresh")
+        m.poll()
+        try await until { await link.writes.count == 1 }
+        #expect(await link.writes == ["fresh"])
+        await m.quit()
+    }
+
     @Test func deviceMismatchAndFailedSaveStopReading() async throws {
         let m = try await connected()
         m.sleep()

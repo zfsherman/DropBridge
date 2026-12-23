@@ -23,6 +23,7 @@ import Observation
     private var seq: UInt64 = 0
     private var pending: TextFrame?
     private var failures = 0
+    private var lastEndpoint: Endpoint?
     private var sleeping = false
     private var terminating = false
 
@@ -58,7 +59,17 @@ import Observation
         guard !sleeping, !terminating, binding?.autoSync != false else { return }
         reset()
         discoveryDenied = false
+        lastEndpoint = nil
         state = .searching
+        observeCandidates()
+        schedule(seconds: 8) { model in
+            if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
+        }
+    }
+
+    /// Listen during backoff too. A newly advertised port can be tried immediately,
+    /// while a cached announcement for the failed connection must respect the delay.
+    private func observeCandidates() {
         let stamp = generation
         let priorClose = closing
         operation = Task { [weak self, link] in
@@ -67,20 +78,18 @@ import Observation
             let stream = await link.discover()
             for await list in stream {
                 guard let self, self.generation == stamp else { return }
-                self.candidates = list
+                if self.state == .searching { self.candidates = list }
                 if let target = self.binding?.deviceID,
-                   let item = list.first(where: { $0.hint == target }) {
+                   let item = list.first(where: { $0.hint == target && $0.endpoint != self.lastEndpoint }) {
                     self.choose(item.endpoint)
                     return
                 }
             }
             guard !Task.isCancelled, let issue = await link.discoveryProblem(),
                   let self, self.generation == stamp else { return }
+            if self.state == .interrupted && Self.canRetry(issue) { return }
             self.discoveryDenied = issue == .permission
             self.fail(issue)
-        }
-        schedule(seconds: 8) { model in
-            if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
         }
     }
 
@@ -89,6 +98,7 @@ import Observation
         guard !terminating, !sleeping, binding?.autoSync != false else { return }
         reset()
         state = .connecting
+        lastEndpoint = endpoint
         discoveryDenied = false
         let stamp = generation, expected = binding?.deviceID, priorClose = closing
         operation = Task { [weak self, link] in
@@ -300,12 +310,15 @@ import Observation
         }
     }
 
+    private static func canRetry(_ problem: Problem) -> Bool {
+        [.notFound, .timeout, .network, .write].contains(problem)
+    }
+
     private func fail(_ problem: Problem) {
         let uncertain = sender != nil
         reset()
         if uncertain { delivery = .unknown }
-        guard binding?.autoSync == true,
-              [.notFound, .timeout, .network, .write].contains(problem) else {
+        guard binding?.autoSync == true, Self.canRetry(problem) else {
             state = .blocked(problem)
             return
         }
@@ -313,6 +326,7 @@ import Observation
         let delay = [2, 5, 15, 30][min(failures, 3)]
         failures += 1
         retryIn = delay
+        observeCandidates()
         schedule(seconds: delay) { $0.retry() }
     }
 

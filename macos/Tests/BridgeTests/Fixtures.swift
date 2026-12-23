@@ -39,19 +39,23 @@ actor TestLink: PhoneLink {
     func releaseConnection() { delay = false; gate?.resume(); gate = nil }
     var target = "phone"
     func changeTarget() { target = "other" }
+    private var advertised = TestLink.endpoint
+    func rotatePort() { advertised = Endpoint(host: Self.endpoint.host, port: Self.endpoint.port + 1) }
+    private(set) var endpoints: [Endpoint] = []
     private var problem: Problem?
     func denyDiscovery() { problem = .permission }
     func discoveryProblem() async -> Problem? { problem }
     func discover() -> AsyncStream<[Candidate]> {
         if problem != nil { return AsyncStream { $0.finish() } }
         return AsyncStream {
-            $0.yield([Candidate(endpoint: Self.endpoint, label: "Pixel 6", hint: "phone")])
+            $0.yield([Candidate(endpoint: advertised, label: "Pixel 6", hint: "phone")])
             $0.finish()
         }
     }
     func pair(_ request: PairRequest) {}
     func connect(_ endpoint: Endpoint, expectedID: String?) async -> Session {
         lifecycle.append("connect")
+        endpoints.append(endpoint)
         if delay { await withCheckedContinuation { gate = $0 } }
         let (stream, output) = AsyncStream<PhoneEvent>.makeStream()
         events = output
