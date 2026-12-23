@@ -32,6 +32,11 @@ actor TestLink: PhoneLink {
     var writes: [String] = []
     var events: AsyncStream<PhoneEvent>.Continuation?
     var waiters: [CheckedContinuation<Void, Never>] = []
+    var lifecycle: [String] = []
+    private var delay = false
+    private var gate: CheckedContinuation<Void, Never>?
+    func delayConnection() { delay = true }
+    func releaseConnection() { delay = false; gate?.resume(); gate = nil }
     var target = "phone"
     func changeTarget() { target = "other" }
     func discover() -> AsyncStream<[Candidate]> {
@@ -41,7 +46,9 @@ actor TestLink: PhoneLink {
         }
     }
     func pair(_ request: PairRequest) {}
-    func connect(_ endpoint: Endpoint, expectedID: String?) -> Session {
+    func connect(_ endpoint: Endpoint, expectedID: String?) async -> Session {
+        lifecycle.append("connect")
+        if delay { await withCheckedContinuation { gate = $0 } }
         let (stream, output) = AsyncStream<PhoneEvent>.makeStream()
         events = output
         return Session(id: UUID(), deviceID: target, label: "Pixel 6", locked: false, events: stream)
@@ -53,6 +60,6 @@ actor TestLink: PhoneLink {
         return Ack(session: frame.session, seq: frame.seq)
     }
     func reply() { if !waiters.isEmpty { waiters.removeFirst().resume() } }
-    func close(_ session: Session) {}
-    func shutdown() { while !waiters.isEmpty { reply() } }
+    func close(_ session: Session) { lifecycle.append("close") }
+    func shutdown() { lifecycle.append("shutdown"); while !waiters.isEmpty { reply() } }
 }

@@ -109,6 +109,9 @@ struct CoordinatorTests {
         await link.changeTarget()
         m.wake()
         try await until { m.state == .blocked(.identity) }
+        m.sleep()
+        m.wake()
+        #expect(m.state == .blocked(.identity))
         source.copy("private"); m.poll()
         #expect(source.reads == 0)
         store.failSave = true
@@ -116,6 +119,39 @@ struct CoordinatorTests {
         #expect(m.state == .blocked(.storage))
         #expect(store.saved == nil)
         await m.quit()
+    }
+
+    @Test func lateConnectionClosesBeforeNextAttemptAndShutdown() async throws {
+        let m = model()
+        await link.delayConnection()
+        m.choose(TestLink.endpoint)
+        try await until { await link.lifecycle == ["connect"] }
+        m.choose(TestLink.endpoint)
+        await link.releaseConnection()
+        try await until { m.state == .confirming }
+        #expect(await link.lifecycle == ["connect", "close", "connect"])
+        await m.quit()
+        #expect(await link.lifecycle == ["connect", "close", "connect", "close", "shutdown"])
+    }
+
+    @Test func supersededBeforeTaskStarts() async throws {
+        let m = try await connected()
+        source.copy("stale"); m.poll()
+        source.copy("current"); m.poll()
+        try await until { await link.writes == ["current"] }
+        await m.quit()
+    }
+
+    @Test func failureToDeleteRevokesPriorFile() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = FileBindingStore(directory: dir)
+        try store.save(Binding(deviceID: "abc", label: "Pixel", autoSync: true))
+        let file = dir.appendingPathComponent("device.json")
+        let bytes = try Data(contentsOf: file)
+        try store.remove()
+        try bytes.write(to: file)
+        #expect(try store.load()?.autoSync == false)
     }
 
     @Test func privateBindingFileAndCorruptInput() throws {

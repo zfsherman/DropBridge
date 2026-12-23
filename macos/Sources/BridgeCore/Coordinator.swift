@@ -193,12 +193,14 @@ import Observation
     public func sleep() {
         sleeping = true
         reset()
+        if case .blocked = state { return }
         state = .asleep
     }
 
     public func wake() {
         guard sleeping else { return }
         sleeping = false
+        if case .blocked = state { return }
         retry()
     }
 
@@ -268,8 +270,15 @@ import Observation
         pending = nil
         guard source.baseline() == changeCount else { delivery = .waiting; return }
         let stamp = generation
+        let version = changeCount
         sender = Task { [weak self, link] in
             guard !Task.isCancelled, self?.generation == stamp else { return }
+            guard self?.seq == frame.seq, self?.source.baseline() == version else {
+                self?.sender = nil
+                if self?.seq == frame.seq { self?.delivery = .waiting }
+                self?.flush()
+                return
+            }
             do {
                 let ack = try await link.write(frame, in: session)
                 guard let self, self.generation == stamp else { return }
@@ -325,15 +334,19 @@ import Observation
         stopReading()
         timer?.cancel()
         monitor?.cancel()
-        operation?.cancel()
+        let previous = operation
+        previous?.cancel()
+        operation = nil
         retryIn = nil
         proposed = nil
         candidates = []
-        if let old = session {
+        let old = session
+        if old != nil || previous != nil {
             let prior = closing
             closing = Task { [link] in
                 await prior?.value
-                await link.close(old)
+                await previous?.value
+                if let old { await link.close(old) }
             }
         }
         session = nil
