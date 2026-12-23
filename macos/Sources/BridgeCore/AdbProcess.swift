@@ -2,7 +2,7 @@ import Darwin
 import Foundation
 
 extension ContinuousClock.Instant {
-    fileprivate func remainingMilliseconds() throws -> Int32 {
+    func remainingMilliseconds() throws -> Int32 {
         let remaining = ContinuousClock.now.duration(to: self)
         guard remaining > .zero else { throw Problem.timeout }
         let left = remaining.components
@@ -19,23 +19,33 @@ final class AdbProcess {
     private let output = Pipe()
     private let exited = DispatchSemaphore(value: 0)
     private let wake: Int32?
+    private let supervisor: Int32
     private var reaped = false
 
-    init(executable: URL, port: UInt16, arguments: [String], wake: Int32?, agent: Bool = false) throws {
-        self.wake = wake
-        if let wake {
-            var fd = pollfd(fd: wake, events: Int16(POLLIN), revents: 0)
-            guard poll(&fd, 1, 0) == 0 else { throw CancellationError() }
-        }
-        process.executableURL = executable
-        process.arguments = ["-P", String(port)] + arguments
+    static var environment: [String: String] {
         var env = ProcessInfo.processInfo.environment.filter {
             ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR"].contains($0.key)
         }
         // Never inherit server sockets, target selectors, tracing, or auto-connect settings.
         env["ADB_MDNS_AUTO_CONNECT"] = "0"
         env["ADB_LOCAL_TRANSPORT_MAX_PORT"] = "1"
-        process.environment = env
+        return env
+    }
+
+    init(server: AdbServer, arguments: [String], cleanup: Bool = false, agent: Bool = false) throws {
+        wake = cleanup ? nil : server.wake
+        supervisor = server.supervisor.statusFD
+        if let wake {
+            var fd = pollfd(fd: wake, events: Int16(POLLIN), revents: 0)
+            guard poll(&fd, 1, 0) == 0 else { throw CancellationError() }
+        }
+        var monitor = pollfd(fd: supervisor, events: Int16(POLLIN), revents: 0)
+        guard poll(&monitor, 1, 0) == 0 else { throw Problem.network }
+        process.executableURL = server.executable
+        // ADB treats numeric -H as a remote server. Without it a missing server
+        // can cause the CLI itself to spawn a new unmonitored daemon.
+        process.arguments = ["-P", String(server.port), "-H", "127.0.0.1"] + arguments
+        process.environment = Self.environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = agent ? FileHandle.nullDevice : output
@@ -70,13 +80,15 @@ final class AdbProcess {
 
     private func wait(_ fd: Int32, _ events: Int32, _ deadline: ContinuousClock.Instant) throws -> Bool {
         var fds = [pollfd(fd: fd, events: Int16(events), revents: 0),
+                   pollfd(fd: supervisor, events: Int16(POLLIN), revents: 0),
                    pollfd(fd: wake ?? -1, events: Int16(POLLIN), revents: 0)]
         while true {
-            let result = poll(&fds, wake == nil ? 1 : 2, try deadline.remainingMilliseconds())
+            let result = poll(&fds, wake == nil ? 2 : 3, try deadline.remainingMilliseconds())
             if result == -1 && errno == EINTR { continue }
             guard result != 0 else { throw Problem.timeout }
             guard result > 0 else { throw Problem.network }
-            if let wake, fds[1].revents != 0 {
+            guard fds[1].revents == 0 else { throw Problem.network }
+            if let wake, fds[2].revents != 0 {
                 var byte: UInt8 = 0
                 _ = Darwin.read(wake, &byte, 1)
                 return false
@@ -131,6 +143,15 @@ struct AdbServer {
     let executable: URL
     let port: UInt16
     let wake: Int32
+    let supervisor: AdbSupervisor
+
+    init(executable: URL, wake: Int32, launch: AdbSupervisor.Launch) throws {
+        self.executable = executable
+        self.wake = wake
+        port = try Self.loopbackPort()
+        supervisor = try AdbSupervisor(executable: executable, port: port, wake: wake,
+                                       until: .now + .seconds(5), launch: launch)
+    }
 
     static func locate() throws -> URL {
         let env = ProcessInfo.processInfo.environment
@@ -171,8 +192,7 @@ struct AdbServer {
     func run(_ arguments: [String], input: Data? = nil, until deadline: ContinuousClock.Instant,
              cleanup: Bool = false, failure: Problem = .network) throws -> String {
         _ = try deadline.remainingMilliseconds()
-        let process = try AdbProcess(executable: executable, port: port, arguments: arguments,
-                                     wake: cleanup ? nil : wake)
+        let process = try AdbProcess(server: self, arguments: arguments, cleanup: cleanup)
         let (status, output) = try process.exchange(input, until: deadline)
         let message = output.lowercased()
         if status != 0 || arguments.first == "connect" || arguments.first == "pair" {

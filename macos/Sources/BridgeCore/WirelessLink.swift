@@ -3,6 +3,7 @@ import os
 
 struct WirelessEnvironment: Sendable {
     var executable: @Sendable () throws -> URL = { try AdbServer.locate() }
+    var launch: AdbSupervisor.Launch = AdbSupervisor.launch
     var resources = Bundle.main.resourceURL ?? Bundle.main.bundleURL
     var directory = URL.applicationSupportDirectory.appendingPathComponent("DropBridge/Agents", isDirectory: true)
     var local: @Sendable (Endpoint) -> Bool = { $0.isLocal() }
@@ -201,15 +202,11 @@ private final class LinkJob: Sendable {
                 guard fcntl(wake.fileHandleForReading.fileDescriptor, F_SETFL, O_NONBLOCK) == 0 else {
                     throw Problem.network
                 }
-                let server = try AdbServer(executable: environment.executable(), port: AdbServer.loopbackPort(),
-                                           wake: wake.fileHandleForReading.fileDescriptor)
                 let resource = try AgentResource(in: environment.resources)
                 let deadline = ContinuousClock.now + .seconds(code == nil ? 21 : 31)
-                defer {
-                    _ = try? server.run(["kill-server"], until: .now + .seconds(1), cleanup: true)
-                }
-                try server.run(["--one-device", "no-usb-dropbridge-test", "start-server"],
-                               until: min(deadline, .now + .seconds(5)), failure: .incompatible)
+                let server = try AdbServer(executable: environment.executable(),
+                                           wake: wake.fileHandleForReading.fileDescriptor, launch: environment.launch)
+                defer { server.supervisor.stop() }
                 if let code {
                     let answer = try server.run(["pair", endpoint.address], input: Data((code + "\n").utf8),
                                                 until: deadline, failure: .pairing)

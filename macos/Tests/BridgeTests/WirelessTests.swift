@@ -26,12 +26,42 @@ private final class WirelessFixture: Sendable {
         try mode.write(to: directory.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
         try Self.script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
-        environment = WirelessEnvironment(executable: { [executable] in executable }, resources: directory,
+        environment = WirelessEnvironment(executable: { [executable] in executable }, launch: Self.supervise,
+            resources: directory,
             directory: directory.appendingPathComponent("registrations"), local: { $0.host == phone.host },
             browse: { AsyncThrowingStream { $0.finish() } }, heartbeat: heartbeat, acknowledgement: acknowledgement)
     }
 
     deinit { try? FileManager.default.removeItem(at: directory) }
+
+    // SwiftPM's test runner has no app entry point. Run the same supervisor
+    // against real pipes and a real disposable child, without invoking AppKit.
+    private static func supervise(_ executable: URL, _ port: UInt16, _ lifetime: Pipe,
+                                  _ status: Pipe, _ exited: DispatchSemaphore) {
+        DispatchQueue.global().async {
+            defer {
+                try? lifetime.fileHandleForReading.close()
+                try? status.fileHandleForWriting.close()
+                exited.signal()
+            }
+            try? AdbSupervisor.supervise(executable: executable, port: port,
+                                         control: lifetime.fileHandleForReading.fileDescriptor,
+                                         status: status.fileHandleForWriting.fileDescriptor)
+            let root = executable.deletingLastPathComponent()
+            let pidFile = root.appendingPathComponent("pid")
+            if let text = try? String(contentsOf: pidFile, encoding: .utf8),
+               let pid = pid_t(text.trimmingCharacters(in: .newlines)) {
+                var code: Int32 = 0
+                let collected = waitpid(pid, &code, WNOHANG) == -1 && errno == ECHILD
+                let trace = root.appendingPathComponent("trace")
+                if let log = try? FileHandle(forWritingTo: trace) {
+                    defer { try? log.close() }
+                    _ = try? log.seekToEnd()
+                    try? log.write(contentsOf: Data((collected ? "stop\n" : "orphan\n").utf8))
+                }
+            }
+        }
+    }
 
     var trace: [String] {
         let url = directory.appendingPathComponent("trace")
@@ -42,6 +72,7 @@ private final class WirelessFixture: Sendable {
     #!/bin/sh
     set -eu
     cd "${0%/*}"
+    if [ "$1" = hold-owner ]; then read -r unused; exit 0; fi
     event() { echo "$1" >> trace; }
     bad() { event unexpected; exit 10; }
     block() {
@@ -55,14 +86,22 @@ private final class WirelessFixture: Sendable {
     port=$2
     shift 2
     mode=$(cat mode)
-    if [ "$*" = "--one-device no-usb-dropbridge-test start-server" ]; then
+    if [ "$*" = "--one-device no-usb-dropbridge-test fork-server server --reply-fd 3" ]; then
       echo "$port" > server
+      echo "$$" > pid
       event start
-      exit 0
+      if [ "$mode" = badready ]; then printf 'NO\n' >&3; exit 1; fi
+      mkfifo "wait-$$"
+      exec 4<> "wait-$$"
+      if [ "$mode" = stalledstart ]; then trap '' TERM; event starting; else printf 'OK\n' >&3; fi
+      exec 3>&-
+      read -r unused <&4
+      exit 1
     fi
+    [ "$1" = -H ] && [ "$2" = 127.0.0.1 ] || bad
+    shift 2
     [ "$port" = "$(cat server)" ] || bad
     case "$*" in
-      kill-server) event stop; exit 0 ;;
       "pair 192.0.2.20:32568")
         [ "$#" = 2 ] && read -r code && [ "$code" = "029381" ] || bad
         event pair
@@ -144,6 +183,70 @@ private final class WirelessFixture: Sendable {
 }
 
 struct WirelessTests {
+    @Test func monitorReapsOnlyItsServerAfterOwnerSIGKILL() throws {
+        let fixture = try WirelessFixture()
+        let lifetime = Pipe(), status = Pipe(), input = Pipe()
+        let owner = Process()
+        let ownerExit = DispatchSemaphore(value: 0), monitorExit = DispatchSemaphore(value: 0)
+        owner.executableURL = fixture.executable
+        owner.arguments = ["hold-owner"]
+        owner.standardInput = input
+        owner.standardOutput = lifetime
+        owner.standardError = FileHandle.nullDevice
+        owner.terminationHandler = { _ in ownerExit.signal() }
+        try owner.run()
+        defer { try? input.fileHandleForWriting.close() }
+        try fixture.environment.launch(fixture.executable, AdbServer.loopbackPort(), lifetime, status, monitorExit)
+        var fd = pollfd(fd: status.fileHandleForReading.fileDescriptor, events: Int16(POLLIN), revents: 0)
+        try #require(poll(&fd, 1, 4000) == 1)
+        let reply = try status.fileHandleForReading.read(upToCount: 3)
+        try #require(reply == Data("OK\n".utf8))
+        try #require(owner.isRunning)
+        try #require(kill(owner.processIdentifier, SIGKILL) == 0)
+        #expect(ownerExit.wait(timeout: .now() + 3) == .success)
+        #expect(monitorExit.wait(timeout: .now() + 3) == .success)
+        #expect(fixture.trace == ["start", "stop"])
+    }
+
+    @Test func launchRequiresReadinessAndCanBeCancelledBeforeIt() async throws {
+        let invalid = try WirelessFixture("badready")
+        let rejected = WirelessLink(environment: invalid.environment)
+        await #expect(throws: Problem.incompatible) { try await rejected.connect(phone, expectedID: nil) }
+        #expect(invalid.trace == ["start", "stop"])
+
+        let fixture = try WirelessFixture("stalledstart")
+        let link = WirelessLink(environment: fixture.environment)
+        let request = Task { try await link.connect(phone, expectedID: nil) }
+        let deadline = ContinuousClock.now + .seconds(4)
+        while !fixture.trace.contains("starting"), ContinuousClock.now < deadline { await Task.yield() }
+        let cancelled = ContinuousClock.now
+        request.cancel()
+        await #expect(throws: CancellationError.self) { try await request.value }
+        #expect(cancelled.duration(to: .now) < .seconds(3))
+        #expect(fixture.trace == ["start", "starting", "stop"])
+    }
+
+    @Test func serverExitDisablesClientsIncludingCleanup() async throws {
+        let fixture = try WirelessFixture()
+        let link = WirelessLink(environment: fixture.environment)
+        let session = try await link.connect(phone, expectedID: nil)
+        let pid = try String(contentsOf: fixture.directory.appendingPathComponent("pid"), encoding: .utf8)
+            .trimmingCharacters(in: .newlines)
+        let fd = open(fixture.directory.appendingPathComponent("wait-" + pid).path, O_WRONLY | O_NONBLOCK)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        try #require(Darwin.write(fd, "x\n", 2) == 2)
+        var events = session.events.makeAsyncIterator()
+        guard case .disconnected(let problem) = await events.next() else {
+            Issue.record("server exit was not propagated"); return
+        }
+        #expect(problem == .network)
+        await link.close(session)
+        #expect(fixture.trace.suffix(2) == ["stop", "eof"])
+        #expect(fixture.trace.filter { $0 == "start" }.count == 1)
+        #expect(!fixture.trace.contains("remove"))
+    }
+
     @Test func addressAndDiscoveryHintsAreStrict() throws {
         let local = inet_addr("192.0.2.1"), mask = inet_addr("255.255.255.0")
         #expect(phone.isPeer(of: local, mask: mask))

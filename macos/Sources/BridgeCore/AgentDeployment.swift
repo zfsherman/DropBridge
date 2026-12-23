@@ -131,8 +131,8 @@ struct WirelessTarget {
         guard try server.run(shell + ["stat", "-c", "%a", remote], until: deadline) == "444",
               try server.run(shell + ["sha256sum", remote], until: deadline) == resource.digest + "  " + remote
         else { throw Problem.incompatible }
-        return try AdbProcess(executable: server.executable, port: server.port,
+        return try AdbProcess(server: server,
                               arguments: shell + ["CLASSPATH=" + remote, "app_process", "/system/bin", "ClipboardAgent"],
-                              wake: server.wake, agent: true)
+                              agent: true)
     }
 }
