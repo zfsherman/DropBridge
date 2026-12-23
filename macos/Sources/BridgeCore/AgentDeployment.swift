@@ -66,7 +66,7 @@ final class AgentRegistration {
     }
 }
 
-struct WirelessTarget {
+struct AdbTarget {
     let server: AdbServer
     let transport: String
     let serial: String
@@ -77,19 +77,31 @@ struct WirelessTarget {
 
     init(server: AdbServer, endpoint: Endpoint, expected: String?, hint: String?,
          until deadline: ContinuousClock.Instant) throws {
-        self.server = server
         let connected = try server.run(["connect", endpoint.address], until: deadline)
         guard connected == "connected to " + endpoint.address
                 || connected == "already connected to " + endpoint.address else { throw Problem.network }
         let devices = try server.run(["devices", "-l"], until: deadline)
         let id = try AdbServer.transport(for: endpoint, in: devices)
+        let dump = try server.run(["-t", id, "shell", "-T", "dumpsys", "adb"], until: deadline)
+        try AdbServer.verifyTLS(dump, port: endpoint.port)
+        try self.init(server: server, id: id, expected: expected, hint: hint, until: deadline)
+    }
+
+    init(usb: USBTransport, executable: URL, wake: Int32, expected: String?,
+         until deadline: ContinuousClock.Instant) throws {
+        let server = AdbServer(shared: executable, wake: wake, usb: usb)
+        try self.init(server: server, id: usb.entry.transport, expected: expected,
+                      hint: usb.entry.device.serial, until: deadline)
+    }
+
+    private init(server: AdbServer, id: String, expected: String?, hint: String?,
+                 until deadline: ContinuousClock.Instant) throws {
+        self.server = server
         transport = id
         let prefix = ["-t", id, "shell", "-T"]
         func prop(_ name: String) throws -> String {
             try server.run(prefix + ["getprop", name], until: deadline)
         }
-        let dump = try server.run(prefix + ["dumpsys", "adb"], until: deadline)
-        try AdbServer.verifyTLS(dump, port: endpoint.port)
         let device = try prop("ro.serialno")
         guard Advertisement.validSerial(device), expected == nil || expected == device,
               hint == nil || hint == device,
@@ -133,6 +145,6 @@ struct WirelessTarget {
         else { throw Problem.incompatible }
         return try AdbProcess(server: server,
                               arguments: shell + ["CLASSPATH=" + remote, "app_process", "/system/bin", "ClipboardAgent"],
-                              agent: true)
+                              until: deadline, agent: true)
     }
 }

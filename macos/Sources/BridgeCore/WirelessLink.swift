@@ -8,13 +8,21 @@ struct WirelessEnvironment: Sendable {
     var directory = URL.applicationSupportDirectory.appendingPathComponent("DropBridge/Agents", isDirectory: true)
     var local: @Sendable (Endpoint) -> Bool = { $0.isLocal() }
     var browse: @Sendable () async -> BonjourBrowser.Feed = { await BonjourBrowser.scan() }
+    var usb = USBEnvironment()
     var heartbeat: Duration = .seconds(3)
     var acknowledgement: Duration = .seconds(3)
+}
+
+private enum LinkRequest: Sendable {
+    case wireless(Endpoint, hint: String?, code: String?)
+    case usb(USBDevice)
 }
 
 public actor WirelessLink: PhoneLink {
     private let environment: WirelessEnvironment
     private var scan: Task<Void, Never>?
+    private let usbQueue = DispatchQueue(label: "DropBridge.usbDiscovery", qos: .utility)
+    private var usbScan: Pipe?
     private var generation = UUID()
     private var discoveryFailure: Problem?
     private var hints: [Endpoint: String] = [:]
@@ -62,6 +70,29 @@ public actor WirelessLink: PhoneLink {
 
     public func discoveryProblem() async -> Problem? { discoveryFailure }
 
+    public func usbDevices() async throws -> [USBDevice] {
+        try Task.checkCancellation()
+        guard !stopped else { throw CancellationError() }
+        try? usbScan?.fileHandleForWriting.close()
+        let wake = Pipe()
+        usbScan = wake
+        defer { if usbScan === wake { usbScan = nil } }
+        let devices = try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { result in
+                usbQueue.async { [environment] in
+                    result.resume(with: Result {
+                        try environment.usb.discover(executable: environment.executable,
+                                                     wake: wake.fileHandleForReading.fileDescriptor,
+                                                     until: .now + .seconds(5))
+                    })
+                }
+            }
+        } onCancel: { try? wake.fileHandleForWriting.close() }
+        try Task.checkCancellation()
+        guard !stopped, usbScan === wake else { throw CancellationError() }
+        return devices
+    }
+
     private func stopDiscovery() {
         generation = UUID()
         scan?.cancel()
@@ -79,10 +110,16 @@ public actor WirelessLink: PhoneLink {
         return session
     }
 
+    public func connectUSB(_ device: USBDevice, expectedID: String?) async throws -> Session {
+        guard Advertisement.validSerial(device.serial), expectedID == nil || expectedID == device.serial
+        else { throw Problem.identity }
+        guard device.state != .unauthorized else { throw Problem.authorization }
+        guard device.state == .authorized else { throw Problem.network }
+        guard let session = try await start(.usb(device), expected: expectedID) else { throw Problem.network }
+        return session
+    }
+
     private func open(_ endpoint: Endpoint, expected: String?, code: String?) async throws -> Session? {
-        try Task.checkCancellation()
-        guard !stopped, active == nil else { throw Problem.network }
-        stopDiscovery()
         let hint = hints[endpoint]
         guard Endpoint(endpoint.address) == endpoint, endpoint.port != 5555, environment.local(endpoint)
         else { throw Problem.invalidAddress }
@@ -92,12 +129,19 @@ public actor WirelessLink: PhoneLink {
         } else if hint != nil {
             throw Problem.pairing
         }
+        return try await start(.wireless(endpoint, hint: hint, code: code), expected: expected)
+    }
+
+    private func start(_ request: LinkRequest, expected: String?) async throws -> Session? {
+        try Task.checkCancellation()
+        guard !stopped, active == nil else { throw Problem.network }
+        stopDiscovery()
         let job = LinkJob()
         active = job
         do {
             let session = try await withTaskCancellationHandler {
                 try await withCheckedThrowingContinuation { continuation in
-                    job.start(environment, endpoint, expected, hint, code, continuation)
+                    job.start(environment, request, expected, continuation)
                 }
             } onCancel: { job.cancel() }
             try Task.checkCancellation()
@@ -137,9 +181,11 @@ public actor WirelessLink: PhoneLink {
     public func shutdown() async {
         stopped = true
         stopDiscovery()
+        try? usbScan?.fileHandleForWriting.close()
         hints.removeAll()
         conflicts.removeAll()
         if let active { await finish(active) }
+        await withCheckedContinuation { done in usbQueue.async { done.resume() } }
     }
 }
 
@@ -159,7 +205,7 @@ private final class LinkJob: Sendable {
         var pending: Request?
     }
     let id = UUID()
-    private let queue = DispatchQueue(label: "DropBridge.wireless", qos: .userInitiated)
+    private let queue = DispatchQueue(label: "DropBridge.clipboard", qos: .userInitiated)
     private let wake = Pipe()
     private let state = OSAllocatedUnfairLock(initialState: State())
     private let events = AsyncStream<PhoneEvent>.makeStream()
@@ -193,8 +239,8 @@ private final class LinkJob: Sendable {
         if !accepted { reply.resume(throwing: Problem.write) }
     }
 
-    func start(_ environment: WirelessEnvironment, _ endpoint: Endpoint, _ expected: String?,
-               _ hint: String?, _ code: String?, _ result: CheckedContinuation<Session?, Error>) {
+    func start(_ environment: WirelessEnvironment, _ request: LinkRequest, _ expected: String?,
+               _ result: CheckedContinuation<Session?, Error>) {
         queue.async { [self] in
             var opened = false
             do {
@@ -203,22 +249,32 @@ private final class LinkJob: Sendable {
                     throw Problem.network
                 }
                 let resource = try AgentResource(in: environment.resources)
-                let deadline = ContinuousClock.now + .seconds(code == nil ? 21 : 31)
-                let server = try AdbServer(executable: environment.executable(),
-                                           wake: wake.fileHandleForReading.fileDescriptor, launch: environment.launch)
-                defer { server.supervisor.stop() }
-                if let code {
-                    let answer = try server.run(["pair", endpoint.address], input: Data((code + "\n").utf8),
-                                                until: deadline, failure: .pairing)
-                    guard let marker = answer.range(of: "Successfully paired to "),
-                          answer[marker.upperBound...].split(whereSeparator: \.isWhitespace).first == Substring(endpoint.address)
-                    else { throw Problem.pairing }
-                    result.resume(returning: nil)
-                    return
+                let deadline = ContinuousClock.now + .seconds(21)
+                let executable = try environment.executable()
+                let fd = wake.fileHandleForReading.fileDescriptor
+                let target: AdbTarget
+                var supervisor: AdbSupervisor?
+                defer { supervisor?.stop() }
+                switch request {
+                case .wireless(let endpoint, let hint, let code):
+                    let server = try AdbServer(executable: executable, wake: fd, launch: environment.launch)
+                    supervisor = server.supervisor
+                    if let code {
+                        let answer = try server.run(["pair", endpoint.address], input: Data((code + "\n").utf8),
+                                                    until: deadline + .seconds(10), failure: .pairing)
+                        guard let marker = answer.range(of: "Successfully paired to "),
+                              answer[marker.upperBound...].split(whereSeparator: \.isWhitespace).first == Substring(endpoint.address)
+                        else { throw Problem.pairing }
+                        result.resume(returning: nil)
+                        return
+                    }
+                    target = try AdbTarget(server: server, endpoint: endpoint, expected: expected,
+                                           hint: hint, until: deadline)
+                case .usb(let device):
+                    let usb = try USBTransport(environment: environment.usb, serial: device.serial, executable: executable,
+                                               wake: fd, until: deadline)
+                    target = try AdbTarget(usb: usb, executable: executable, wake: fd, expected: expected, until: deadline)
                 }
-
-                let target = try WirelessTarget(server: server, endpoint: endpoint, expected: expected,
-                                                hint: hint, until: deadline)
                 let registration = try AgentRegistration(directory: environment.directory, serial: target.serial)
                 defer { try? target.cleanup(registration, until: .now + .seconds(2)) }
                 let agent = try target.launch(resource, registration: registration, until: deadline)

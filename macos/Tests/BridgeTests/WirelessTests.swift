@@ -4,6 +4,7 @@ import Testing
 @testable import BridgeCore
 
 private let phone = Endpoint(host: "192.0.2.20", port: 32567)
+private let usbPhone = USBDevice(serial: "TEST123", label: "Pixel 6", state: .authorized)
 
 /// A fake executable, resource bundle and application support folder per test.
 /// Only event names are written to the trace. Nothing reaches a real ADB server.
@@ -26,10 +27,31 @@ private final class WirelessFixture: Sendable {
         try mode.write(to: directory.appendingPathComponent("mode"), atomically: true, encoding: .utf8)
         try Self.script.write(to: executable, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: executable.path)
+        let usb = USBEnvironment(attached: { ["TEST123"] }, query: { [directory] service, _, _ in
+            func exists(_ name: String) -> Bool {
+                FileManager.default.fileExists(atPath: directory.appendingPathComponent(name).path)
+            }
+            switch service {
+            case "host:version": return mode == "versionMismatch" ? "0028" : "0029"
+            case "host:devices-l":
+                if mode == "needsServer", !exists("shared") { return nil }
+                if mode == "usbLost", exists("remote") { return nil }
+                let id = mode == "usbChanged" && exists("remote") ? 3 : 2
+                let state = ["unauthorized", "offline"].contains(mode) ? mode : "device"
+                return """
+                emulator-5554 device transport_id:1
+                OTHER device usb:2-1 model:Pixel_6 transport_id:4
+                TEST123 \(state) model:Pixel_6 transport_id:\(id)
+                192.0.2.20:32567 device model:Pixel_6 transport_id:19
+                """
+            default: throw Problem.network
+            }
+        })
         environment = WirelessEnvironment(executable: { [executable] in executable }, launch: Self.supervise,
             resources: directory,
             directory: directory.appendingPathComponent("registrations"), local: { $0.host == phone.host },
-            browse: { AsyncThrowingStream { $0.finish() } }, heartbeat: heartbeat, acknowledgement: acknowledgement)
+            browse: { AsyncThrowingStream { $0.finish() } }, usb: usb,
+            heartbeat: heartbeat, acknowledgement: acknowledgement)
     }
 
     deinit { try? FileManager.default.removeItem(at: directory) }
@@ -81,12 +103,20 @@ private final class WirelessFixture: Sendable {
       event blocked
       read -r unused < stalled
     }
-    [ "$1" = -P ] && [ "$2" -gt 1024 ] && [ "$2" != 5037 ] || bad
-    [ "$ADB_MDNS_AUTO_CONNECT" = 0 ] && [ "$ADB_LOCAL_TRANSPORT_MAX_PORT" -lt 5555 ] || bad
+    [ "$1" = -P ] && [ "$2" -gt 1024 ] || bad
     port=$2
     shift 2
     mode=$(cat mode)
+    if [ "$port" = 5037 ] && [ "$*" = start-server ]; then
+      [ "$mode" = needsServer ] || bad
+      [ -z "${ADB_MDNS_AUTO_CONNECT-}" ] && [ -z "${ADB_LOCAL_TRANSPORT_MAX_PORT-}" ] || bad
+      event shared-start
+      touch shared
+      exit 0
+    fi
+    [ "$ADB_MDNS_AUTO_CONNECT" = 0 ] && [ "$ADB_LOCAL_TRANSPORT_MAX_PORT" -lt 5555 ] || bad
     if [ "$*" = "--one-device no-usb-dropbridge-test fork-server server --reply-fd 3" ]; then
+      [ "$port" != 5037 ] || bad
       echo "$port" > server
       echo "$$" > pid
       event start
@@ -101,7 +131,16 @@ private final class WirelessFixture: Sendable {
     fi
     [ "$1" = -H ] && [ "$2" = 127.0.0.1 ] || bad
     shift 2
-    [ "$port" = "$(cat server)" ] || bad
+    if [ "$port" = 5037 ]; then
+      if [ "$*" = version ]; then
+        event version
+        echo 'Android Debug Bridge version 1.0.41'
+        exit 0
+      fi
+      [ "$1" = -t ] && [ "$2" = 2 ] || bad
+    else
+      [ "$port" = "$(cat server)" ] || bad
+    fi
     case "$*" in
       "pair 192.0.2.20:32568")
         [ "$#" = 2 ] && read -r code && [ "$code" = "029381" ] || bad
@@ -126,7 +165,7 @@ private final class WirelessFixture: Sendable {
         echo '192.0.2.20:32567 device product:oriole model:Pixel_6 transport_id:19'
         exit 0 ;;
     esac
-    [ "$1" = -t ] && [ "$2" = 19 ] || bad
+    if [ "$port" != 5037 ]; then [ "$1" = -t ] && [ "$2" = 19 ] || bad; fi
     shift 2
     if [ "$1" = push ]; then
       [ "$#" = 3 ] && [ "$2" = "$PWD/ClipboardAgent.jar" ] && [ "$3" = "$(cat remote)/ClipboardAgent.jar" ] || bad
@@ -137,8 +176,9 @@ private final class WirelessFixture: Sendable {
     shift 2
     case "$*" in
       "dumpsys adb")
+        [ "$port" != 5037 ] || bad
         if [ "$mode" = wrongtls ]; then echo "tls_port: 32566"; else echo "  tls_port: 32567"; fi ;;
-      "getprop ro.serialno") event serial; echo TEST123 ;;
+      "getprop ro.serialno") event serial; if [ "$mode" = wrongserial ]; then echo OTHER; else echo TEST123; fi ;;
       "getprop ro.kernel.qemu") if [ "$mode" = emulator ]; then echo 1; else echo 0; fi ;;
       "getprop ro.boot.qemu") echo ;;
       "getprop ro.product.model") echo 'Pixel 6' ;;
@@ -466,6 +506,109 @@ struct WirelessTests {
         await #expect(throws: Problem.write) { try await link.write(frame, in: old) }
         #expect(fixture.trace.suffix(8) == ["serial", "remove", "rmdir", "mkdir", "push", "readonly", "sha", "agent"])
         await link.close(fresh)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.environment.directory.path).isEmpty)
+    }
+}
+
+struct USBLinkTests {
+    @Test func discoveryRequiresAUniquePhysicalSerialAndTransport() {
+        let row = "TEST123 device model:Pixel_6 transport_id:2"
+        let list = """
+        \(row)
+        ABC123 unauthorized usb:1-2 transport_id:1
+        DEF123 offline transport_id:4
+        192.0.2.20:32567 device model:Pixel_6 transport_id:19
+        adb-TEST123-r4N4._adb-tls-connect._tcp device transport_id:20
+        emulator-5554 device transport_id:3
+        NOTATTACHED device usb:fake transport_id:9
+        """
+        let all = USBEnvironment.entries(list, attached: ["TEST123", "ABC123", "DEF123", "emulator-5554"])
+        #expect(all.map(\.device) == [usbPhone, USBDevice(serial: "ABC123", label: "Android", state: .unauthorized),
+                                     USBDevice(serial: "DEF123", label: "Android", state: .offline)])
+        #expect(all.map(\.transport) == ["2", "1", "4"])
+        #expect(USBEnvironment.entries(row, attached: ["TEST123", "TEST123"]).isEmpty)
+        for invalid in [row + "\n" + row, row + "\nOTHER device transport_id:2", row + " transport_id:1",
+                        row + "\nTEST123 offline transport_id:7", row + "x", "TEST123 device transport_id:0",
+                        "TEST123 device transport_id:02", "TEST123 recovery transport_id:1"] {
+            #expect(USBEnvironment.entries(invalid, attached: ["TEST123"]).isEmpty)
+        }
+    }
+
+    @Test func noUSBDoesNotStartOrProbeTheServer() async throws {
+        let fixture = try WirelessFixture()
+        var environment = fixture.environment
+        environment.usb.attached = { [] }
+        environment.usb.query = { _, _, _ in throw Problem.network }
+        environment.executable = { throw Problem.missingADB }
+        let link = WirelessLink(environment: environment)
+        #expect(try await link.usbDevices().isEmpty)
+        #expect(fixture.trace.isEmpty)
+        await link.shutdown()
+        await #expect(throws: CancellationError.self) { try await link.usbDevices() }
+    }
+
+    @Test func onlyConnectionRefusalMayStartSharedServerAndNeverStopIt() async throws {
+        let fixture = try WirelessFixture("needsServer")
+        let link = WirelessLink(environment: fixture.environment)
+        #expect(try await link.usbDevices() == [usbPhone])
+        #expect(try await link.usbDevices() == [usbPhone])
+        await link.shutdown()
+        #expect(fixture.trace == ["shared-start"])
+        var environment = fixture.environment
+        environment.usb.query = { _, _, _ in throw Problem.timeout }
+        let stalled = WirelessLink(environment: environment)
+        await #expect(throws: Problem.timeout) { try await stalled.usbDevices() }
+        #expect(fixture.trace == ["shared-start"])
+    }
+
+    @Test func usbSessionUsesOnlyVerifiedTransportAndAcknowledgesFrames() async throws {
+        let fixture = try WirelessFixture()
+        let link = WirelessLink(environment: fixture.environment)
+        #expect(try await link.usbDevices() == [usbPhone])
+        let session = try await link.connectUSB(usbPhone, expectedID: "TEST123")
+        #expect(session.deviceID == "TEST123")
+        await #expect(throws: Problem.network) { try await link.connect(phone, expectedID: "TEST123") }
+        let message = TextFrame(session: session.id, seq: 1, text: "你好\n🛜")
+        let ack = try await link.write(message, in: session)
+        #expect(ack.session == session.id && ack.seq == 1)
+        await link.close(session)
+        #expect(fixture.trace == ["version", "serial", "mkdir", "push", "readonly", "sha",
+                                  "agent", "set", "eof", "remove", "rmdir"])
+        let wifi = try await link.connect(phone, expectedID: "TEST123")
+        await #expect(throws: Problem.write) { try await link.write(message, in: session) }
+        #expect(try await link.usbDevices() == [usbPhone])
+        await #expect(throws: Problem.network) { try await link.connectUSB(usbPhone, expectedID: "TEST123") }
+        await link.close(wifi)
+        #expect(fixture.trace.suffix(2) == ["rmdir", "stop"])
+        #expect(!fixture.trace.contains("unexpected"))
+    }
+
+    @Test func usbChecksIdentityAndServerVersionBeforeDeployment() async throws {
+        for (mode, problem) in [("wrongserial", Problem.identity), ("emulator", .identity), ("old", .incompatible),
+                                ("unauthorized", .authorization), ("offline", .network), ("versionMismatch", .incompatible),
+                                ("usbChanged", .identity), ("usbLost", .notFound)] {
+            let fixture = try WirelessFixture(mode)
+            let link = WirelessLink(environment: fixture.environment)
+            await #expect(throws: Problem.identity) { try await link.connectUSB(usbPhone, expectedID: "OTHER") }
+            #expect(fixture.trace.isEmpty)
+            await #expect(throws: problem) { try await link.connectUSB(usbPhone, expectedID: "TEST123") }
+            #expect(!fixture.trace.contains("push") && !fixture.trace.contains("remove"))
+            #expect(!fixture.trace.contains("unexpected") && !fixture.trace.contains("stop"))
+            if mode == "versionMismatch" { #expect(fixture.trace == ["version"]) }
+            if mode == "usbChanged" || mode == "usbLost" { #expect(fixture.trace.last == "mkdir") }
+        }
+    }
+
+    @Test func unpluggedUSBCleanupIsRetriedOnTheSamePhoneOverWiFi() async throws {
+        let fixture = try WirelessFixture("usbLost")
+        let link = WirelessLink(environment: fixture.environment)
+        await #expect(throws: Problem.notFound) { try await link.connectUSB(usbPhone, expectedID: "TEST123") }
+        #expect(fixture.trace == ["version", "serial", "mkdir"])
+        await #expect(throws: Problem.identity) { try await link.connect(phone, expectedID: "OTHER") }
+        #expect(!fixture.trace.contains("remove"))
+        let wifi = try await link.connect(phone, expectedID: "TEST123")
+        #expect(fixture.trace.suffix(8) == ["serial", "remove", "rmdir", "mkdir", "push", "readonly", "sha", "agent"])
+        await link.close(wifi)
         #expect(try FileManager.default.contentsOfDirectory(atPath: fixture.environment.directory.path).isEmpty)
     }
 }

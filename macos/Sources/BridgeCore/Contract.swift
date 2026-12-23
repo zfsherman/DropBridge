@@ -1,14 +1,48 @@
 import Foundation
 
+public enum ConnectionMode: String, CaseIterable, Codable, Sendable {
+    case automatic, usb, wifi
+}
+
+public enum SyncChannel: Sendable, Equatable {
+    case usb, wifi
+}
+
+public struct USBDevice: Identifiable, Equatable, Sendable {
+    public enum State: Sendable, Equatable { case authorized, unauthorized, offline }
+
+    public let serial: String
+    public let label: String
+    public let state: State
+    public var id: String { serial }
+
+    public init(serial: String, label: String, state: State) {
+        self.serial = serial
+        self.label = label
+        self.state = state
+    }
+}
+
 public struct Binding: Codable, Equatable, Sendable {
     public let deviceID: String
     public let label: String
     public var autoSync: Bool
 
-    public init(deviceID: String, label: String, autoSync: Bool) {
+    public var mode: ConnectionMode
+
+    public init(deviceID: String, label: String, autoSync: Bool, mode: ConnectionMode = .automatic) {
         self.deviceID = deviceID
         self.label = label
         self.autoSync = autoSync
+        self.mode = mode
+    }
+
+    public init(from decoder: Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try fields.decode(String.self, forKey: .deviceID)
+        label = try fields.decode(String.self, forKey: .label)
+        autoSync = try fields.decode(Bool.self, forKey: .autoSync)
+        mode = try fields.decodeIfPresent(ConnectionMode.self, forKey: .mode) ?? .automatic
     }
 }
 
@@ -128,6 +162,8 @@ public protocol PhoneLink: Sendable {
     func discoveryProblem() async -> Problem?
     func pair(_ request: PairRequest) async throws
     func connect(_ endpoint: Endpoint, expectedID: String?) async throws -> Session
+    func usbDevices() async throws -> [USBDevice]
+    func connectUSB(_ device: USBDevice, expectedID: String?) async throws -> Session
     /// Return only a validated OK acknowledgement. Enforce a 3-second limit.
     func write(_ frame: TextFrame, in session: Session) async throws -> Ack
     func close(_ session: Session) async
@@ -145,4 +181,8 @@ public protocol PhoneLink: Sendable {
 
 public extension PhoneLink {
     func discoveryProblem() async -> Problem? { nil }
+    func usbDevices() async throws -> [USBDevice] { [] }
+    func connectUSB(_ device: USBDevice, expectedID: String?) async throws -> Session {
+        throw Problem.notFound
+    }
 }

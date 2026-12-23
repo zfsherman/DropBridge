@@ -22,30 +22,44 @@ final class AdbProcess {
     private let supervisor: Int32
     private var reaped = false
 
-    static var environment: [String: String] {
-        var env = ProcessInfo.processInfo.environment.filter {
+    private static var baseEnvironment: [String: String] {
+        ProcessInfo.processInfo.environment.filter {
             ["HOME", "USER", "LOGNAME", "PATH", "TMPDIR"].contains($0.key)
         }
+    }
+
+    static var environment: [String: String] {
+        var env = baseEnvironment
         // Never inherit server sockets, target selectors, tracing, or auto-connect settings.
         env["ADB_MDNS_AUTO_CONNECT"] = "0"
         env["ADB_LOCAL_TRANSPORT_MAX_PORT"] = "1"
         return env
     }
 
-    init(server: AdbServer, arguments: [String], cleanup: Bool = false, agent: Bool = false) throws {
+    init(server: AdbServer, arguments: [String], until deadline: ContinuousClock.Instant,
+         cleanup: Bool = false, agent: Bool = false) throws {
         wake = cleanup ? nil : server.wake
-        supervisor = server.supervisor.statusFD
+        supervisor = server.supervisor?.statusFD ?? -1
         if let wake {
             var fd = pollfd(fd: wake, events: Int16(POLLIN), revents: 0)
             guard poll(&fd, 1, 0) == 0 else { throw CancellationError() }
         }
-        var monitor = pollfd(fd: supervisor, events: Int16(POLLIN), revents: 0)
-        guard poll(&monitor, 1, 0) == 0 else { throw Problem.network }
+        if supervisor >= 0 {
+            var monitor = pollfd(fd: supervisor, events: Int16(POLLIN), revents: 0)
+            guard poll(&monitor, 1, 0) == 0 else { throw Problem.network }
+        } else if let usb = server.usb {
+            try usb.validate(wake: wake ?? -1, until: deadline)
+        } else {
+            guard arguments == ["version"] || arguments == ["start-server"] else { throw Problem.network }
+        }
         process.executableURL = server.executable
         // ADB treats numeric -H as a remote server. Without it a missing server
         // can cause the CLI itself to spawn a new unmonitored daemon.
-        process.arguments = ["-P", String(server.port), "-H", "127.0.0.1"] + arguments
-        process.environment = Self.environment
+        let start = server.port == 5037 && arguments == ["start-server"]
+        let host = start ? [] : ["-H", "127.0.0.1"]
+        process.arguments = ["-P", String(server.port)] + host + arguments
+        // A shared server must retain normal emulator and mDNS discovery.
+        process.environment = start ? Self.baseEnvironment : Self.environment
         process.standardInput = input
         process.standardOutput = output
         process.standardError = agent ? FileHandle.nullDevice : output
@@ -143,11 +157,21 @@ struct AdbServer {
     let executable: URL
     let port: UInt16
     let wake: Int32
-    let supervisor: AdbSupervisor
+    let supervisor: AdbSupervisor?
+    let usb: USBTransport?
+
+    init(shared executable: URL, wake: Int32, usb: USBTransport? = nil) {
+        self.executable = executable
+        self.wake = wake
+        self.usb = usb
+        port = 5037
+        supervisor = nil
+    }
 
     init(executable: URL, wake: Int32, launch: AdbSupervisor.Launch) throws {
         self.executable = executable
         self.wake = wake
+        usb = nil
         port = try Self.loopbackPort()
         supervisor = try AdbSupervisor(executable: executable, port: port, wake: wake,
                                        until: .now + .seconds(5), launch: launch)
@@ -192,7 +216,7 @@ struct AdbServer {
     func run(_ arguments: [String], input: Data? = nil, until deadline: ContinuousClock.Instant,
              cleanup: Bool = false, failure: Problem = .network) throws -> String {
         _ = try deadline.remainingMilliseconds()
-        let process = try AdbProcess(server: self, arguments: arguments, cleanup: cleanup)
+        let process = try AdbProcess(server: self, arguments: arguments, until: deadline, cleanup: cleanup)
         let (status, output) = try process.exchange(input, until: deadline)
         let message = output.lowercased()
         if status != 0 || arguments.first == "connect" || arguments.first == "pair" {

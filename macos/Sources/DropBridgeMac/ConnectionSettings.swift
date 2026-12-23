@@ -15,9 +15,10 @@ extension ConnectionView {
                 }
                 .padding(.vertical, 12)
                 PanelRule()
-                detailRow("连接方式", value: coordinator.state.statusTitle)
+                detailRow("当前状态", value: model.statusTitle)
                 PanelRule()
                 detailRow("同步方向", value: "Mac → " + device.label)
+                connectionModeControl
                 preference
             }
             PanelRule()
@@ -68,7 +69,7 @@ extension ConnectionView {
             Explanation("开启后，Mac 新复制的文本会覆盖手机剪贴板。连接中断时不缓存，重新连接后不补发。")
             Explanation("不保留正文或历史。跳过带有敏感标记的内容，但未标记的密码和验证码仍可能发送。复制前建议先关闭同步。")
             Explanation("关闭后停止读取新内容，不清空手机剪贴板。已经发出的最后一条仍可能写入。")
-            Explanation("调试授权范围超出剪贴板。要撤销授权，请在手机的「无线调试」中忘记这台 Mac。")
+            Explanation("调试授权范围超出剪贴板。在手机的「开发者选项」中，可撤销 USB 调试授权，或在「无线调试」中忘记这台 Mac。")
         }
     }
 }
@@ -80,7 +81,7 @@ struct ForgetConfirmation: View {
     var body: some View {
         PanelBody {
             Heading("忘记" + (model.coordinator.binding.map { " " + $0.label } ?? "设备记录") + "？")
-            Explanation("将清除这台手机的连接记录和同步偏好。下次需要重新选择。手机上的无线调试授权需在系统设置中单独撤销。")
+            Explanation("将清除连接记录和同步偏好。下次需要重新选择设备。USB 和无线调试授权需在手机的「开发者选项」中单独撤销。")
             Button("忘记设备", role: .destructive, action: model.forget)
                 .buttonStyle(PanelButton(.destructive)).padding(.top, 5)
             Button("取消", action: model.back)
@@ -151,7 +152,7 @@ struct AddressForm: View {
 
     private var submitTitle: String {
         switch model.page {
-        case .adb: model.coordinator.state == .blocked(.missingADB) ? "保存并重试" : "保存"
+        case .adb: model.needsADB ? "保存并重试" : "保存"
         case .pair: "配对"
         default: "连接"
         }

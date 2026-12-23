@@ -19,9 +19,10 @@ struct QuickShareTests {
         func send(_ command: QuickCommand) { commands.append(command) }
         func stop() { stopped = true }
 
-        func offer(_ id: String = "a", pin: String? = "0142", kind: String = "files") {
+        func offer(_ id: String = "a", pin: String? = "0142", kind: String = "files",
+                   files: [String] = ["照片.jpg"]) {
             receive?(QuickEvent(type: "offer", id: id, direction: "in", name: "Pixel\n 6", pin: pin,
-                                files: kind == "files" ? ["照片.jpg"] : [], total: 22, kind: kind))
+                                files: kind == "files" ? files : [], total: 22, kind: kind))
         }
     }
 
@@ -94,6 +95,66 @@ struct QuickShareTests {
         #expect(model.transfer?.phase == .finished && model.transfer?.done == 22)
         model.dismiss()
         #expect(model.transfer == nil)
+    }
+
+    @Test(arguments: [["照片.jpg"], ["照片.jpg", " 项目 #1.txt"]])
+    func revealSelectsOnlyTheActualSavedFiles(_ offered: [String]) throws {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        var saved = offered
+        saved[0] = "1_照片.jpg"
+        let urls = saved.map { inbox.appendingPathComponent($0) }
+        for file in urls + [inbox.appendingPathComponent("照片.jpg")] { try Data().write(to: file) }
+        let model = QuickShareModel(directory: inbox) { transport }
+        model.setEnabled(true)
+        transport.offer(files: offered)
+        model.accept()
+        transport.receive?(QuickEvent(type: "finished", id: "a", files: saved, done: 22))
+        var selected: [URL] = []
+        model.reveal(select: { selected = $0 }, openFolder: { _ in false })
+        #expect(selected == urls)
+        #expect(model.transfer == nil)
+    }
+
+    @Test func revealSkipsMissingFilesAndPathsOutsideTheInbox() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let inbox = root.appendingPathComponent("inbox")
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = inbox.appendingPathComponent("留存.txt")
+        let other = root.appendingPathComponent("other.txt")
+        try Data().write(to: file)
+        try Data().write(to: other)
+        try FileManager.default.createSymbolicLink(at: inbox.appendingPathComponent("link"), withDestinationURL: other)
+        let names = ["已移走.txt", "留存.txt", "../other.txt", "link", other.path]
+        let model = QuickShareModel(directory: inbox) { transport }
+        model.setEnabled(true)
+        transport.offer(files: names)
+        model.accept()
+        transport.receive?(QuickEvent(type: "finished", id: "a", files: names, done: 22))
+        var selected: [URL] = []
+        model.reveal(select: { selected = $0 }, openFolder: { _ in false })
+        #expect(selected == [file])
+    }
+
+    @Test func revealFallsBackToInboxWithoutGuessingTheOriginalName() throws {
+        let inbox = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: inbox) }
+        try Data().write(to: inbox.appendingPathComponent("照片.jpg"))
+        let model = QuickShareModel(directory: inbox) { transport }
+        model.setEnabled(true)
+        transport.offer()
+        model.accept()
+        transport.receive?(QuickEvent(type: "finished", id: "a", done: 22))
+        var opened: URL?
+        model.reveal(select: { _ in Issue.record("未知保存名时不应选中同名旧文件") },
+                     openFolder: { opened = $0; return false })
+        #expect(opened == inbox)
+        #expect(model.errorMessage != nil && model.transfer != nil)
+        model.reveal(select: { _ in Issue.record("不应选中文件") }, openFolder: { $0 == inbox })
+        #expect(model.errorMessage == nil && model.transfer == nil)
     }
 
     @Test func sharedTextNeedsManualCopyAndCannotEchoToADB() {

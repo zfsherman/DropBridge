@@ -6,6 +6,10 @@ import Observation
 @MainActor @Observable public final class Coordinator: SyncControl {
     public private(set) var state: LinkState = .unbound
     public private(set) var binding: Binding?
+    public var connectionMode: ConnectionMode { binding?.mode ?? .automatic }
+    public private(set) var channel: SyncChannel?
+    public private(set) var usbDevices: [USBDevice] = []
+    public private(set) var usbProblem: Problem?
     public private(set) var candidates: [Candidate] = []
     public private(set) var proposed: Binding?
     public private(set) var delivery: Delivery = .waiting
@@ -16,6 +20,19 @@ import Observation
     private let source: any TextSource
     private let store: any BindingStore
     private let automaticTimers: Bool
+    private let usbScanInterval: Duration
+    private enum USBRetry {
+        case ready, after(ContinuousClock.Instant), onReattachment(Problem)
+
+        var canConnect: Bool {
+            switch self {
+            case .ready: true
+            case .after(let time): .now >= time
+            case .onReattachment: false
+            }
+        }
+    }
+    private var usbRetry: USBRetry = .ready
     private var session: Session?
     private var locked = false
     private var changeCount = 0
@@ -33,13 +50,15 @@ import Observation
     @ObservationIgnored private var sender: Task<Void, Never>?
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var closing: Task<Void, Never>?
+    @ObservationIgnored private var usbObserver: Task<Void, Never>?
 
     public init(link: any PhoneLink, source: any TextSource, store: any BindingStore,
-                automaticTimers: Bool = true) {
+                automaticTimers: Bool = true, usbScanInterval: Duration = .seconds(2)) {
         self.link = link
         self.source = source
         self.store = store
         self.automaticTimers = automaticTimers
+        self.usbScanInterval = usbScanInterval
     }
 
     public func launch() {
@@ -52,16 +71,94 @@ import Observation
         guard !sleeping, !terminating else { return }
         guard let binding else { reset(); state = .unbound; return }
         guard binding.autoSync else { reset(); state = .disabled; return }
+        usbRetry = .ready
         search()
     }
 
     public func search() {
         guard !sleeping, !terminating, binding?.autoSync != false else { return }
+        if binding != nil && connectionMode != .wifi {
+            searchUSB()
+        } else {
+            searchWireless()
+        }
+    }
+
+    public func searchUSB() {
+        guard !sleeping, !terminating, binding?.autoSync != false, connectionMode != .wifi else { return }
         reset()
+        channel = .usb
+        state = .searching
+        observeUSB()
+    }
+
+    private func searchWireless() {
+        reset()
+        channel = .wifi
         state = .searching
         observeCandidates()
+        observeUSB()
         schedule(seconds: 8) { model in
             if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
+        }
+    }
+
+    /// Inspect USB first on launch. While using Wi-Fi, keep watching for the
+    /// bound phone. A connected USB session already has disconnects and a heartbeat.
+    private func observeUSB() {
+        let initialScan = channel == .usb && state == .searching
+        guard initialScan || (channel == .wifi && binding?.autoSync == true && connectionMode == .automatic),
+              usbObserver == nil, !sleeping, !terminating, !clipboardDenied,
+              state != .blocked(.storage), state != .blocked(.missingAgent) else { return }
+        let stamp = generation
+        usbObserver = Task { [weak self, link, usbScanInterval] in
+            if !initialScan {
+                do { try await Task.sleep(for: usbScanInterval) } catch { return }
+            }
+            while !Task.isCancelled {
+                let devices: [USBDevice]
+                let issue: Problem?
+                do {
+                    devices = try await link.usbDevices()
+                    issue = nil
+                } catch {
+                    devices = []
+                    issue = error as? Problem ?? .network
+                }
+                guard !Task.isCancelled, self?.generation == stamp else { return }
+                self?.updateUSB(devices, issue: issue)
+                do { try await Task.sleep(for: usbScanInterval) } catch { return }
+            }
+        }
+    }
+
+    private func updateUSB(_ list: [USBDevice], issue: Problem?) {
+        if usbDevices != list { usbDevices = list }
+        guard let binding, binding.autoSync else {
+            if usbProblem != issue { usbProblem = issue }
+            return
+        }
+        let matches = list.filter { $0.serial == binding.deviceID }
+        if issue == nil && !matches.contains(where: { $0.state == .authorized }) { usbRetry = .ready }
+        let problem: Problem?
+        if case .onReattachment(let failure) = usbRetry { problem = failure }
+        else { problem = issue }
+        if usbProblem != problem { usbProblem = problem }
+        if matches.count == 1, let device = matches.first, device.state == .authorized,
+           sender == nil, pending == nil, usbRetry.canConnect {
+            chooseUSB(device)
+        } else if channel == .usb && connectionMode == .automatic {
+            searchWireless()
+        }
+    }
+
+    public func chooseUSB(_ device: USBDevice) {
+        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .wifi,
+              !device.serial.isEmpty, device.state == .authorized,
+              usbDevices.filter({ $0.serial == device.serial }) == [device],
+              binding == nil || binding?.deviceID == device.serial else { return }
+        connect(channel: .usb, expected: device.serial) { link in
+            try await link.connectUSB(device, expectedID: device.serial)
         }
     }
 
@@ -96,32 +193,43 @@ import Observation
 
     /// Manual endpoint or deliberate selection. The authenticated identity is checked again.
     public func choose(_ endpoint: Endpoint) {
-        guard !terminating, !sleeping, binding?.autoSync != false else { return }
-        reset()
-        state = .connecting
+        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .usb else { return }
+        let expected = binding?.deviceID
+        connect(channel: .wifi, expected: expected) { link in
+            try await link.connect(endpoint, expectedID: expected)
+        }
         lastEndpoint = endpoint
-        let stamp = generation, expected = binding?.deviceID, priorClose = closing
+    }
+
+    private func connect(channel: SyncChannel, expected: String?,
+                         open: @escaping @Sendable (any PhoneLink) async throws -> Session) {
+        reset()
+        self.channel = channel
+        state = .connecting
+        let stamp = generation, priorClose = closing
         operation = Task { [weak self, link] in
             await priorClose?.value
             guard !Task.isCancelled else { return }
             do {
-                let connected = try await link.connect(endpoint, expectedID: expected)
+                let connected = try await open(link)
                 guard let self, self.generation == stamp else {
                     await link.close(connected)
                     return
                 }
-                self.accept(connected)
+                self.accept(connected, expected: expected)
             } catch {
                 guard let self, self.generation == stamp else { return }
                 self.fail(error as? Problem ?? .network)
             }
         }
+        observeUSB()
         schedule(seconds: 25) { $0.fail(.timeout) }
     }
 
     public func pair(_ request: PairRequest) {
-        guard !terminating, !sleeping, binding?.autoSync != false else { return }
+        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .usb else { return }
         reset()
+        channel = .wifi
         state = .connecting
         let stamp = generation, priorClose = closing
         operation = Task { [weak self, link] in
@@ -145,11 +253,11 @@ import Observation
         else { state = .unbound }
     }
 
-    private func accept(_ connected: Session) {
+    private func accept(_ connected: Session, expected: String?) {
         timer?.cancel()
         session = connected
         guard !connected.deviceID.isEmpty, !connected.label.isEmpty,
-              binding == nil || binding?.deviceID == connected.deviceID else {
+              expected == nil || expected == connected.deviceID else {
             fail(.identity)
             return
         }
@@ -185,19 +293,38 @@ import Observation
         guard var value = binding, !terminating else { return }
         if !enabled { reset() }
         value.autoSync = enabled
+        guard save(value) else { return }
+        if !enabled { state = .disabled }
+        else if session == nil { retry() }
+        else if state == .confirming { beginReading() }
+    }
+
+    public func setConnectionMode(_ mode: ConnectionMode) {
+        guard var value = binding, mode != value.mode, !terminating else { return }
+        value.mode = mode
+        guard save(value), value.autoSync, !sleeping, !clipboardDenied else { return }
+        if session != nil && (mode == .automatic || (mode == .usb && channel == .usb)
+                             || (mode == .wifi && channel == .wifi)) {
+            stopObservingUSB()
+            usbRetry = .ready
+            observeUSB()
+            return
+        }
+        retry()
+    }
+
+    private func save(_ value: Binding) -> Bool {
         do {
             try store.save(value)
             binding = value
+            return true
         } catch {
             reset()
             try? store.remove()
             binding = nil
             state = .blocked(.storage)
-            return
+            return false
         }
-        if !enabled { state = .disabled }
-        else if session == nil { retry() }
-        else if state == .confirming { beginReading() }
     }
 
     public func forget() {
@@ -211,7 +338,10 @@ import Observation
         sleeping = true
         // A blocked session is already stopped. Preserve the permission prompt
         // the user needs to resolve across sleep and wake.
-        if case .blocked = state { return }
+        if case .blocked = state {
+            stopObservingUSB()
+            return
+        }
         reset()
         state = .asleep
     }
@@ -219,7 +349,7 @@ import Observation
     public func wake() {
         guard sleeping else { return }
         sleeping = false
-        if case .blocked = state { return }
+        if case .blocked = state { observeUSB(); return }
         retry()
     }
 
@@ -244,6 +374,7 @@ import Observation
     private func beginReading() {
         guard !terminating, !sleeping, binding?.autoSync == true, session != nil else { return }
         failures = 0
+        observeUSB()
         if locked { state = .locked; return }
         changeCount = source.baseline()
         delivery = .waiting
@@ -319,11 +450,25 @@ import Observation
     private func fail(_ problem: Problem, readingClipboard: Bool = false) {
         let uncertain = sender != nil
         let failedEndpoint = lastEndpoint
+        let failedChannel = channel
+        if failedChannel == .usb, binding?.autoSync == true, connectionMode == .automatic,
+           !readingClipboard, problem != .missingAgent, problem != .storage {
+            // Avoid repeatedly tearing down healthy Wi-Fi for an incompatible
+            // USB transport. Removal, a new authorization or manual retry resets it.
+            if !Self.canRetry(problem) { usbRetry = .onReattachment(problem) }
+            else if session == nil { usbRetry = .after(.now + .seconds(30)) }
+            else { usbRetry = .ready }
+            searchWireless()
+            if uncertain { delivery = .unknown }
+            return
+        }
         reset()
+        channel = failedChannel
         clipboardDenied = readingClipboard
         if uncertain { delivery = .unknown }
         guard binding?.autoSync == true, Self.canRetry(problem) else {
             state = .blocked(problem)
+            observeUSB()
             return
         }
         state = .interrupted
@@ -331,8 +476,11 @@ import Observation
         let delay = [2, 5, 15, 30][min(failures, 3)]
         failures += 1
         retryIn = delay
-        observeCandidates()
-        schedule(seconds: delay) { $0.retry() }
+        if failedChannel == .wifi {
+            observeCandidates()
+            observeUSB()
+        }
+        schedule(seconds: delay) { $0.search() }
     }
 
     private func schedule(seconds: Int, action: @escaping @MainActor (Coordinator) -> Void) {
@@ -355,8 +503,17 @@ import Observation
         delivery = .waiting
     }
 
+    private func stopObservingUSB() {
+        usbObserver?.cancel()
+        usbObserver = nil
+        usbDevices = []
+        usbProblem = nil
+    }
+
     private func reset() {
         generation = UUID()
+        stopObservingUSB()
+        channel = nil
         clipboardDenied = false
         stopReading()
         timer?.cancel()

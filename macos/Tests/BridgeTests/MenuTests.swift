@@ -5,6 +5,18 @@ import Testing
 
 @MainActor
 struct MenuTests {
+    @Test func menuBarIconUsesOnlyTemplateStrokes() throws {
+        let image = MenuBarIcon.makeImage()
+        #expect(image.isTemplate)
+        #expect(image.size == NSSize(width: 20, height: 20))
+        let data = try #require(image.tiffRepresentation)
+        let bitmap = try #require(NSBitmapImageRep(data: data))
+        let middle = bitmap.pixelsWide / 2
+        #expect(bitmap.colorAt(x: middle, y: 0)?.alphaComponent == 0)
+        #expect(bitmap.colorAt(x: middle, y: bitmap.pixelsHigh - 1)?.alphaComponent == 0)
+        #expect((0..<bitmap.pixelsHigh).contains { (bitmap.colorAt(x: middle, y: $0)?.alphaComponent ?? 0) > 0.4 })
+    }
+
     @MainActor private final class Board: PasteboardReading {
         var changeCount = 0
         var canReadInBackground = true

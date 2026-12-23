@@ -18,3 +18,4 @@
 | --- | --- | --- | --- |
 | 001 | [电脑与 Android 剪贴板互传](001-android-clipboard/000-plan.md) | 2026-12-23 | 已本地交付。Mac 菜单栏向 Pixel 6 无线同步新文本，按设备记住开关。拔线集成与正式应用均已验证，部分验收待补。[实施记录](001-android-clipboard/001-action.md) · [使用说明](../macos/README.md) · [设计规范](../DESIGN.md) · [网页备选](001-android-clipboard/web-alternative.md) |
 | 002 | [连接、同步与传输反馈](002-interaction-feedback/000-plan.md) | 2026-12-23 | 规划中。现有界面分析与候选优化，覆盖 Mac 菜单栏、手机网页和 Windows / Linux 桌面端。范围待讨论。 |
+| 003 | [Mac 菜单栏设备视图](003-mac-device-panel/000-plan.md) | 2026-12-23 | B 版已在本机安装验证。设备状态与连接方式集中显示，剪贴板同步和快速分享共用两行操作区。[实施记录](003-mac-device-panel/001-action.md) · [交互稿](003-mac-device-panel/ui/index.html) · [深色](003-mac-device-panel/ui/b-dark.png) · [浅色](003-mac-device-panel/ui/b-light.png) |

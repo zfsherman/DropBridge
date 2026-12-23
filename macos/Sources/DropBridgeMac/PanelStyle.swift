@@ -1,3 +1,4 @@
+import BridgeCore
 import SwiftUI
 
 extension Color {
@@ -14,14 +15,17 @@ extension Color {
         })
     }
 
-    static let surface = adaptive(0xf4f8fc, 0x19273c)
-    static let ink = adaptive(0x0f172a, 0xf8fafc)
-    static let detail = adaptive(0x48596c, 0xc4d4e3)
-    static let rule = adaptive(0xc9d3e0, 0x45596f)
-    static let tone = adaptive(0xe3ecf6, 0x30445e)
-    static let action = adaptive(0x0369a1, 0x72d2ff)
-    static let success = adaptive(0x087456, 0x60e6b9)
+    static let surface = adaptive(0xf2f3f7, 0x22242a)
+    static let ink = adaptive(0x181a20, 0xf8f9fc)
+    static let detail = adaptive(0x5c616d, 0xb6bbc5)
+    static let rule = adaptive(0xd5d7df, 0x464850)
+    static let tone = adaptive(0xe3e6ed, 0x3c3e46)
+    static let action = adaptive(0x075bbb, 0x75c1ff)
+    static let success = adaptive(0x087456, 0x55d896)
     static let caution = adaptive(0x995009, 0xffcf78)
+    static let panelGroup = adaptive(0xffffff, 0x34363e)
+    static let connectionDot = adaptive(0x148056, 0x55d896)
+    static let secondaryIcon = adaptive(0x676b74, 0x9ea6b1)
     static let failure = adaptive(0xb42334, 0xff99aa)
 }
 
@@ -90,21 +94,20 @@ private struct PanelButtonLabel: View {
 
 struct DeviceRoute: View {
     enum Mode {
-        case connected, busy, offline, paused, locked
+        case candidate, busy, offline
 
-        var symbol: String {
+        func symbol(channel: SyncChannel?) -> String {
             switch self {
-            case .connected: "wifi"
-            case .busy: "arrow.triangle.2.circlepath"
-            case .offline: "wifi.slash"
-            case .paused: "pause"
-            case .locked: "lock"
+            case .candidate: channel?.symbol ?? "arrow.right"
+            case .busy: channel?.symbol ?? "arrow.triangle.2.circlepath"
+            case .offline: channel == .wifi ? "wifi.slash" : channel?.symbol ?? "link"
             }
         }
     }
 
     let name: String
     let mode: Mode
+    var channel: SyncChannel?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -115,15 +118,12 @@ struct DeviceRoute: View {
                 if mode == .busy && !reduceMotion {
                     ProgressView().controlSize(.small).frame(width: 20)
                 } else {
-                    Image(systemName: mode.symbol).font(.system(size: 17, weight: .medium)).frame(width: 20)
+                    Image(systemName: mode.symbol(channel: channel))
+                        .font(.system(size: 17, weight: .medium)).frame(width: 20)
                 }
-                wire.overlay(alignment: .trailing) {
-                    if mode == .connected {
-                        Image(systemName: "chevron.right").font(.system(size: 11, weight: .bold))
-                    }
-                }
+                wire
             }
-            .foregroundStyle(mode == .connected ? Color.action : .detail)
+            .foregroundStyle(Color.detail)
             .padding(.top, 9)
             .frame(height: 64)
             device(name, screen: phone)
@@ -139,7 +139,7 @@ struct DeviceRoute: View {
                 path.move(to: CGPoint(x: 1, y: 1))
                 path.addLine(to: CGPoint(x: geometry.size.width - 1, y: 1))
             }
-            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: mode == .connected ? [] : [1, 3]))
+            .stroke(style: StrokeStyle(lineWidth: 2, lineCap: .round, dash: [1, 3]))
             .opacity(0.8)
         }.frame(height: 2)
     }
@@ -153,43 +153,12 @@ struct DeviceRoute: View {
     }
 
     private var laptop: some View {
-        VStack(spacing: 0) {
-            EllipticalGradient(stops: [
-                .init(color: Color(rgb: 0x88f9fb), location: 0), .init(color: Color(rgb: 0x128cd2), location: 0.44),
-                .init(color: Color(rgb: 0x09276c), location: 0.49), .init(color: Color(rgb: 0x1988e1), location: 0.62),
-                .init(color: Color(rgb: 0x69e0f9), location: 0.66), .init(color: Color(rgb: 0x4364d0), location: 0.71),
-                .init(color: Color(rgb: 0x18286b), location: 1)
-            ], center: .topLeading, endRadiusFraction: 1)
-            .frame(width: 67, height: 43)
-            .scaleEffect(x: 1.4, y: 1.6, anchor: .topLeading)
-            .clipShape(RoundedRectangle(cornerRadius: 2))
-            .overlay(alignment: .top) {
-                Capsule().fill(Color(rgb: 0x10161e)).frame(width: 13, height: 4).offset(y: -2)
-            }
-            .padding(3)
-            .background(Color(rgb: 0x10161e), in: RoundedRectangle(cornerRadius: 5))
-            .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color(rgb: 0x8a97a1)))
-            UnevenRoundedRectangle(bottomLeadingRadius: 5, bottomTrailingRadius: 5)
-                .fill(LinearGradient(colors: [Color(rgb: 0xdbe2e9), Color(rgb: 0x8997a7)],
-                                     startPoint: .top, endPoint: .bottom))
-                .frame(width: 89, height: 5)
-        }
+        PanelDevices.Laptop()
+            .scaleEffect(0.69, anchor: .bottom)
+            .frame(width: 88, height: 52, alignment: .bottom)
     }
 
     private var phone: some View {
-        EllipticalGradient(stops: [
-            .init(color: Color(rgb: 0xdaf6c5), location: 0), .init(color: Color(rgb: 0x6dcab6), location: 0.48),
-            .init(color: Color(rgb: 0x127379), location: 0.49), .init(color: Color(rgb: 0x0f454b), location: 0.69),
-            .init(color: Color(rgb: 0x33a7a6), location: 0.70), .init(color: Color(rgb: 0x92e2c8), location: 1)
-        ], center: UnitPoint(x: 0.13, y: 0.1), endRadiusFraction: 1)
-        .frame(width: 28, height: 59)
-        .scaleEffect(x: 1.3, y: 1, anchor: .leading)
-        .clipShape(RoundedRectangle(cornerRadius: 5))
-        .overlay(alignment: .top) {
-            Circle().fill(Color(rgb: 0x0c1319)).frame(width: 3, height: 3).padding(.top, 2)
-        }
-        .padding(2)
-        .background(Color(rgb: 0x10161e), in: RoundedRectangle(cornerRadius: 7))
-        .overlay(RoundedRectangle(cornerRadius: 7).stroke(Color(rgb: 0x8290a3)))
+        PanelDevices.Phone(height: 63)
     }
 }

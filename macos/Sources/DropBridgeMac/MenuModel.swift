@@ -60,6 +60,35 @@ import Observation
         coordinator.search()
     }
 
+    var showWirelessOptions: Bool {
+        coordinator.channel != .usb && coordinator.connectionMode != .usb
+    }
+
+    func searchUSB() {
+        home()
+        coordinator.searchUSB()
+    }
+
+    func chooseUSB(_ device: USBDevice) {
+        guard device.state == .authorized, coordinator.usbDevices.contains(device) else { return }
+        home()
+        coordinator.chooseUSB(device)
+    }
+
+    func retryConnection() {
+        home()
+        if coordinator.binding != nil { coordinator.retry() }
+        else if coordinator.channel == .usb { coordinator.searchUSB() }
+        else { coordinator.search() }
+    }
+
+    func setConnectionMode(_ mode: ConnectionMode) {
+        guard coordinator.binding != nil, coordinator.connectionMode != mode else { return }
+        pairing = false
+        coordinator.setConnectionMode(mode)
+        if coordinator.binding == nil { home() }
+    }
+
     func choose(_ endpoint: Endpoint) {
         home()
         connectionAddress = "\(endpoint.host):\(endpoint.port)"
@@ -116,6 +145,11 @@ import Observation
         validationError = nil
     }
 
+    var needsADB: Bool {
+        coordinator.state == .blocked(.missingADB) ||
+            (coordinator.state == .searching && coordinator.channel == .usb && coordinator.usbProblem == .missingADB)
+    }
+
     func saveADBPath() {
         let path = (adbPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         if path.isEmpty {
@@ -130,7 +164,7 @@ import Observation
             }
             defaults.set(path, forKey: "adbPath")
         }
-        if coordinator.state == .blocked(.missingADB) { search() }
+        if needsADB { retryConnection() }
         else { back() }
     }
 

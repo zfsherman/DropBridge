@@ -21,10 +21,7 @@ import SwiftUI
         installShortcuts()
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
-        let icon = appIcon.copy() as? NSImage
-        icon?.size = NSSize(width: 20, height: 20)
-        icon?.isTemplate = false
-        statusItem.button?.image = icon
+        statusItem.button?.image = MenuBarIcon.makeImage()
         model.quickShare.requestFiles = { [weak self] peer in self?.chooseFiles(for: peer) }
         model.quickShare.refreshAlert = { [weak self] in self?.refreshAlert() }
         popover.behavior = .transient
@@ -88,8 +85,7 @@ import SwiftUI
 
     private func observeStatus() {
         let title = withObservationTracking {
-            "DropBridge，" + model.coordinator.state.statusTitle
-                + (model.quickShare.ready ? "，快速分享已开启" : "")
+            model.menuBarTitle
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeStatus() }
         }

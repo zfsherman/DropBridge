@@ -13,20 +13,26 @@ struct QuickShareLink: View {
 
     var body: some View {
         Button { model.open(.quickShare) } label: {
-            HStack(spacing: 9) {
-                Image(systemName: "square.and.arrow.up").font(.system(size: 17))
-                    .frame(width: 18).foregroundStyle(Color.action).accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("快速分享").font(.system(size: 14, weight: .semibold)).foregroundStyle(Color.ink)
-                    Text("与附近设备收发文件").font(.system(size: 12))
+            HStack(spacing: 11) {
+                FeatureIcon.share
+                VStack(alignment: .leading, spacing: 3.5) {
+                    Text("快速分享").font(.system(size: 13.5, weight: .medium)).foregroundStyle(Color.ink)
+                    Text("与附近设备收发文件").font(.system(size: 12)).foregroundStyle(Color.detail)
                 }
-                Spacer()
-                Text(status).font(.system(size: 12)).lineLimit(1)
-                Image(systemName: "chevron.right").accessibilityHidden(true)
+                Spacer(minLength: 0)
+                HStack(spacing: 7) {
+                    Text(status).font(.system(size: 12)).foregroundStyle(Color.detail)
+                    Image(systemName: "chevron.right").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(Color.secondaryIcon).accessibilityHidden(true)
+                }
+                .fixedSize()
             }
-            .frame(minHeight: 40)
+            .frame(minHeight: 61)
         }
-        .padding(.horizontal, 12).padding(.vertical, 6)
+        .buttonStyle(PanelActionStyle())
+        .accessibilityLabel("快速分享")
+        .accessibilityValue(status)
+        .accessibilityHint("与附近设备收发文件")
     }
 }
 
@@ -42,7 +48,7 @@ struct QuickSharePage: View {
                 Spacer()
                 Toggle("通过 Quick Share 收发文件", isOn: Binding(get: { model.enabled }, set: model.setEnabled))
                     .labelsHidden().toggleStyle(.switch)
-                    .tint(Color(rgb: 0x0369a1))
+                    .tint(.blue)
                     .disabled(model.transfer?.isActive == true)
             }
             Explanation("开启后，同一局域网内的附近设备可以发现这台 Mac。每次接收前都会询问。")

@@ -1,31 +1,58 @@
 import BridgeCore
 import SwiftUI
 
-extension LinkState {
-    var statusTitle: String {
+extension SyncChannel {
+    var title: String { self == .usb ? "USB" : "Wi-Fi" }
+    var symbol: String { self == .usb ? "cable.connector" : "wifi" }
+}
+
+extension ConnectionMode {
+    var title: String {
         switch self {
-        case .unbound: "连接 Android 手机"
-        case .disabled: "自动同步已关闭"
-        case .searching: "正在查找手机"
-        case .connecting: "正在连接"
-        case .confirming: "请确认接收设备"
-        case .ready: "Wi-Fi 已连接"
-        case .locked: "手机已锁定"
-        case .interrupted: "连接已断开"
-        case .asleep: "等待 Mac 唤醒"
-        case .blocked: "同步需要处理"
+        case .automatic: "自动"
+        case .usb: "仅 USB"
+        case .wifi: "仅 Wi-Fi"
         }
     }
 
-    var statusSymbol: String {
+    var hint: String {
         switch self {
-        case .disabled, .asleep: "pause.circle"
-        case .interrupted: "wifi.slash"
-        case .blocked: "exclamationmark.triangle"
-        case .locked: "lock"
-        case .ready: "list.clipboard.fill"
-        default: "list.clipboard"
+        case .automatic: "优先 USB，拔线后尝试用 Wi-Fi 连接原手机。"
+        case .usb: "只在数据线连接时同步，拔线后暂停。"
+        case .wifi: "只使用无线调试，插入数据线也不会切换。"
         }
+    }
+}
+
+extension MenuModel {
+    var statusTitle: String {
+        let channel = coordinator.channel
+        let prefix = channel.map { $0.title + " · " } ?? ""
+        switch coordinator.state {
+        case .unbound: return "未绑定手机"
+        case .disabled: return "自动同步已关闭"
+        case .searching:
+            if channel == .usb {
+                if coordinator.usbProblem != nil { return "USB 检测失败" }
+                return usbDiscovery.title
+            }
+            return prefix + "正在查找手机"
+        case .connecting: return prefix + (pairing ? "正在配对" : "正在连接")
+        case .confirming: return prefix + "请确认接收设备"
+        case .ready: return (channel?.title ?? "手机") + " 已连接"
+        case .locked: return prefix + "手机已锁定"
+        case .interrupted: return (channel?.title ?? "连接") + " 已断开"
+        case .asleep: return "等待 Mac 唤醒"
+        case .blocked(let problem):
+            let title = Recovery(problem, clipboardDenied: clipboardDenied, channel: channel).title
+            return channel == .usb && title.contains("USB") ? title : prefix + title
+        }
+    }
+
+    var menuBarTitle: String {
+        "DropBridge，" + statusTitle
+            + (coordinator.binding != nil ? "，连接方式为" + coordinator.connectionMode.title : "")
+            + (quickShare.ready ? "，快速分享已开启" : "")
     }
 }
 
@@ -34,7 +61,7 @@ struct Recovery {
     let explanation: String
     let symbol: String
 
-    init(_ problem: Problem, clipboardDenied: Bool) {
+    init(_ problem: Problem, clipboardDenied: Bool, channel: SyncChannel? = nil) {
         (title, explanation, symbol) = switch problem {
         case .missingADB:
             ("找不到 adb", "请选择已安装的 Android SDK 中的 platform-tools/adb，然后重试。", "terminal")
@@ -44,6 +71,14 @@ struct Recovery {
             ("手机或助手不兼容", "请使用运行 Android 17 的 Pixel 6，并检查应用包中的助手版本与校验文件。", "iphone.slash")
         case .permission where clipboardDenied:
             ("Mac 未允许读取剪贴板", "请在「系统设置」中将 DropBridge 的剪贴板访问设为「始终允许」，重试后重新复制。", "lock")
+        case .permission where channel == .usb:
+            ("无法访问 USB 设备", "请解锁设备，重新插拔数据线，并在 Mac 上允许配件连接。", "lock")
+        case .authorization where channel == .usb:
+            (USBDiscovery.unauthorized.title, USBDiscovery.unauthorized.detail, "lock")
+        case .identity where channel == .usb:
+            ("USB 设备不匹配", "请核对序列号并重新连接选中的手机。若需更换已绑定的设备，请先在连接设置中忘记原设备。", "iphone.slash")
+        case .notFound where channel == .usb, .network where channel == .usb, .timeout where channel == .usb:
+            ("USB 连接中断", "请使用支持数据传输的线缆重新连接手机，解锁并打开「USB 调试」。", "cable.connector")
         case .permission:
             ("无法访问本地网络", "请在「系统设置」的「隐私与安全性」中允许 DropBridge 访问本地网络。", "wifi.exclamationmark")
         case .authorization:
@@ -71,35 +106,32 @@ struct Recovery {
 struct Activity {
     let title: String
     let detail: String
-    let symbol: String
-    let color: Color
 
     init(_ result: Delivery, name: String, enabled: Bool) {
         guard enabled else {
-            (title, detail, symbol, color) = ("同步已关闭", "不会读取新复制的文本。", "pause", .detail)
+            (title, detail) = ("同步已关闭", "已停止读取剪贴板")
             return
         }
-        (title, detail, symbol, color) = switch result {
+        (title, detail) = switch result {
         case .waiting:
-            ("等待复制新文本", "只发送纯文本，不保留历史。", "clipboard", .detail)
+            ("仅同步 Mac 新复制的纯文本", "等待复制新文本")
         case .sending:
-            ("正在同步", "等待手机确认写入。", "clock", .detail)
+            ("等待手机确认写入", "正在同步…")
         case .sent(let time):
-            ("已同步到 " + name, time.formatted(date: .omitted, time: .standard) + " · 可以在手机上粘贴了。",
-             "checkmark.circle", .success)
+            ("已同步到 " + name, "已同步到手机 · " + time.formatted(date: .omitted, time: .shortened))
         case .unknown:
-            ("未能确认，请重新复制", "恢复连接后不会补发。", "questionmark.circle", .caution)
+            ("恢复连接后不会补发", "写入未确认，请检查手机")
         case .skipped(let reason):
-            ("未同步这次复制", Self.reason(reason), reason == .sensitive ? "lock" : "info.circle", .caution)
+            ("未同步这次复制", Self.reason(reason))
         }
     }
 
     private static func reason(_ reason: SkipReason) -> String {
         switch reason {
-        case .sensitive: "检测到敏感或临时内容标记。"
-        case .notText: "仅同步单项纯文本，跳过图片和文件。"
-        case .empty: "剪贴板为空。"
-        case .tooLarge: "文本超过 64 KiB，请分段复制。"
+        case .sensitive: "已跳过敏感或临时内容"
+        case .notText: "仅同步单项纯文本"
+        case .empty: "已跳过空文本"
+        case .tooLarge: "超过 64 KiB，请分段复制"
         }
     }
 }

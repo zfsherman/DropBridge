@@ -14,6 +14,7 @@ struct QuickTransfer: Identifiable, Equatable {
     let name: String
     var pin: String?
     var files: [String]
+    var savedFileURLs: [URL] = []
     var total: UInt64
     var done: UInt64 = 0
     let kind: String
@@ -134,10 +135,30 @@ struct QuickTransfer: Identifiable, Equatable {
     }
 
     func reveal() {
+        reveal(select: NSWorkspace.shared.activateFileViewerSelecting, openFolder: NSWorkspace.shared.open)
+    }
+
+    func reveal(select: ([URL]) -> Void, openFolder: (URL) -> Bool) {
         guard let item = transfer, item.incoming, item.kind == "files", item.phase == .finished else { return }
-        // Reveal the fixed destination. Never open a file or interpret a peer's path.
-        if NSWorkspace.shared.open(directory) { dismiss() }
-        else { errorMessage = "无法打开「下载」中的 DropBridge 文件夹。" }
+        let files = item.savedFileURLs.filter { url in
+            let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+            return attributes?[.type] as? FileAttributeType == .typeRegular
+        }
+        if !files.isEmpty {
+            select(files)
+        } else if !openFolder(directory) {
+            errorMessage = "无法打开「下载」中的 DropBridge 文件夹。"
+            return
+        }
+        errorMessage = nil
+        dismiss()
+    }
+
+    private func savedFileURL(_ name: String) -> URL? {
+        // Accept only a direct child of the inbox. Display labels can lose whitespace.
+        guard !name.isEmpty, !name.hasPrefix("."), !name.contains("/"), !name.contains("\\"),
+              !name.contains(":"), !name.utf8.contains(0) else { return nil }
+        return directory.appending(component: name, directoryHint: .notDirectory)
     }
 
     func copyReceivedText() { copyReceivedText(to: .general) }
@@ -204,6 +225,7 @@ struct QuickTransfer: Identifiable, Equatable {
         case "finished" where item.phase != .offer:
             item.phase = .finished
             if item.incoming, item.kind == "files", let saved = event.files, saved.count == item.files.count {
+                item.savedFileURLs = saved.compactMap(savedFileURL)
                 item.files = saved.map(Self.label)
             }
             if item.incoming && item.kind != "files" {
