@@ -4,8 +4,12 @@ import BridgeCore
 @main
 struct DropBridgeMain {
     @MainActor static func main() {
-        let alert = NSAlert()
-        alert.messageText = "DropBridge 组件尚未就绪"
-        alert.runModal()
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let source = PasteboardSource()
+        let coordinator = Coordinator(link: WirelessLink(), source: source, store: FileBindingStore())
+        let controller = MenuController(model: MenuModel(coordinator: coordinator, source: source))
+        app.delegate = controller
+        withExtendedLifetime(controller) { app.run() }
     }
 }
