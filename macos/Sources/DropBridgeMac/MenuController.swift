@@ -7,6 +7,7 @@ import SwiftUI
     private let model: MenuModel
     private let popover = NSPopover()
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+    private var adbPicker: NSOpenPanel?
     private var terminating = false
 
     init(model: MenuModel) {
@@ -20,7 +21,9 @@ import SwiftUI
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
-        let panel = ConnectionView(model: model, icon: appIcon, close: { [weak self] in
+        let panel = ConnectionView(model: model, icon: appIcon, chooseADB: { [weak self] in
+            self?.chooseADB()
+        }, close: { [weak self] in
             self?.popover.performClose(nil)
         }, resize: { [weak self] size in
             guard let self, popover.contentSize != size else { return }
@@ -36,6 +39,15 @@ import SwiftUI
         workspace.addObserver(self, selector: #selector(wake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
         model.coordinator.launch()
         observeStatus()
+        if model.coordinator.binding == nil {
+            // Wait for AppKit to finish placing the status item before anchoring the popover.
+            DispatchQueue.main.async { [weak self] in self?.showPanel() }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showPanel()
+        return false
     }
 
     private var appIcon: NSImage {
@@ -81,13 +93,50 @@ import SwiftUI
     }
 
     @objc private func togglePanel() {
+        if popover.isShown { popover.performClose(nil) }
+        else { showPanel() }
+    }
+
+    private func showPanel() {
         guard !terminating, let button = statusItem.button else { return }
-        if popover.isShown {
-            popover.performClose(nil)
-        } else {
-            NSApp.activate()
+        NSApp.activate()
+        if let adbPicker {
+            adbPicker.makeKeyAndOrderFront(nil)
+            return
+        }
+        if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            popover.contentViewController?.view.window?.makeKey()
+        }
+        popover.contentViewController?.view.window?.makeKey()
+    }
+
+    static func defaultADBDirectory(home: URL = .homeDirectory) -> URL? {
+        let tools = home.appending(path: "Library/Android/sdk/platform-tools", directoryHint: .isDirectory)
+        return (try? tools.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true ? tools : nil
+    }
+
+    private func chooseADB() {
+        guard !terminating, adbPicker == nil, model.page == .adb else { return }
+        let picker = NSOpenPanel()
+        picker.title = "选择 Android SDK 中的 adb"
+        picker.prompt = "选择"
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = false
+        picker.showsHiddenFiles = true
+        if let tools = Self.defaultADBDirectory() { picker.directoryURL = tools }
+
+        // A transient popover can't reliably host a sheet. Keep the draft in
+        // the model and hand focus to a single independent picker until it ends.
+        adbPicker = picker
+        popover.close()
+        NSApp.activate()
+        picker.begin { [weak self] response in
+            guard let self, let picker = adbPicker else { return }
+            adbPicker = nil
+            guard !terminating else { return }
+            model.finishADBSelection(response == .OK ? picker.url : nil)
+            // Let the picker finish handling Return or Escape before restoring focus.
+            DispatchQueue.main.async { [weak self] in self?.showPanel() }
         }
     }
 
@@ -108,6 +157,7 @@ import SwiftUI
         guard !terminating else { return .terminateLater }
         terminating = true
         NSWorkspace.shared.notificationCenter.removeObserver(self)
+        adbPicker?.cancel(nil)
         popover.close()
         Task {
             await model.coordinator.quit()

@@ -113,6 +113,12 @@ import Observation
         coordinator.forget()
     }
 
+    func finishADBSelection(_ file: URL?) {
+        guard page == .adb, let file else { return }
+        adbPath = file.path
+        validationError = nil
+    }
+
     func saveADBPath() {
         let path = (adbPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         if path.isEmpty {

@@ -4,6 +4,7 @@ import SwiftUI
 struct ConnectionView: View {
     @Bindable var model: MenuModel
     let icon: NSImage
+    let chooseADB: () -> Void
     let close: () -> Void
     let resize: (CGSize) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -44,10 +45,7 @@ struct ConnectionView: View {
             }
         }
         .onDisappear { visible = false }
-        .onExitCommand {
-            if backTitle != nil { model.back() }
-            else { close() }
-        }
+        .onExitCommand(perform: backTitle == nil ? close : nil)
     }
 
     @ViewBuilder private var content: some View {
@@ -55,7 +53,7 @@ struct ConnectionView: View {
         case .home: home
         case .settings: settings
         case .privacy: privacy
-        case .manual, .pair, .adb: AddressForm(model: model)
+        case .manual, .pair, .adb: AddressForm(model: model, chooseADB: chooseADB)
         case .forget: ForgetConfirmation(model: model)
         }
     }
@@ -87,6 +85,7 @@ struct ConnectionView: View {
                 Button(action: model.back) {
                     Image(systemName: "chevron.left").font(.system(size: 15, weight: .medium)).frame(width: 18)
                 }
+                .keyboardShortcut(.cancelAction)
                 .accessibilityLabel("返回")
                 .help("返回")
                 Text(backTitle).accessibilityAddTraits(.isHeader)

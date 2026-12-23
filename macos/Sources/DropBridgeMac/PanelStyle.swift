@@ -38,10 +38,19 @@ struct PanelButton: ButtonStyle {
     enum Kind { case primary, secondary, destructive, link, plain }
 
     let kind: Kind
-    @State private var hovering = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(_ kind: Kind) { self.kind = kind }
+
+    func makeBody(configuration: Configuration) -> some View {
+        PanelButtonLabel(kind: kind, configuration: configuration)
+    }
+}
+
+private struct PanelButtonLabel: View {
+    let kind: PanelButton.Kind
+    let configuration: ButtonStyleConfiguration
+    @State private var hovering = false
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var background: Color {
         switch kind {
@@ -61,7 +70,7 @@ struct PanelButton: ButtonStyle {
         }
     }
 
-    func makeBody(configuration: Configuration) -> some View {
+    var body: some View {
         let small = kind == .link || kind == .plain
         configuration.label
             .font(.system(size: small ? 13 : 14, weight: small ? .medium : .semibold))

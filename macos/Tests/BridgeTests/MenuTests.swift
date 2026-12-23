@@ -133,6 +133,21 @@ struct MenuTests {
         await model.coordinator.quit()
     }
 
+    @Test func backLeavesOnlyOneFormAndClearsTheCode() {
+        let model = menu()
+        model.open(.manual)
+        model.connectionAddress = "192.168.1.7:35000"
+        model.open(.pair)
+        model.code = "000123"
+        model.back()
+        #expect(model.page == .manual)
+        #expect(model.connectionAddress == "192.168.1.7:35000")
+        #expect(model.code.isEmpty)
+        model.back()
+        #expect(model.page == .home)
+        #expect(model.coordinator.state == .unbound)
+    }
+
     @Test func closesAndFailedAttemptsDiscardCode() async throws {
         let model = menu(transport: RejectedPair())
         model.open(.pair)
@@ -175,6 +190,15 @@ struct MenuTests {
         await model.coordinator.quit()
     }
 
+    @Test func pickerPrefersInstalledPlatformToolsDirectory() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let tools = home.appendingPathComponent("Library/Android/sdk/platform-tools", isDirectory: true)
+        #expect(MenuController.defaultADBDirectory(home: home) == nil)
+        try FileManager.default.createDirectory(at: tools, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: home) }
+        #expect(MenuController.defaultADBDirectory(home: home)?.path == tools.path)
+    }
+
     @Test func adbPathRequiresExecutableAndCanBeReset() throws {
         let id = UUID().uuidString
         let defaults = try #require(UserDefaults(suiteName: id))
@@ -189,10 +213,18 @@ struct MenuTests {
         model.open(.adb)
         model.adbPath = directory.path
         model.saveADBPath()
-        #expect(model.validationError != nil)
+        let error = try #require(model.validationError)
+        model.clearSensitiveInput()
+        model.finishADBSelection(nil)
+        #expect(model.page == .adb)
+        #expect(model.adbPath == directory.path)
+        #expect(model.validationError == error)
         let file = directory.appendingPathComponent("adb")
         try Data().write(to: file)
-        model.adbPath = file.path
+        model.finishADBSelection(file)
+        #expect(model.adbPath == file.path)
+        #expect(model.validationError == nil)
+        #expect(defaults.string(forKey: "adbPath") == nil)
         model.saveADBPath()
         #expect(model.page == .adb)
         #expect(defaults.string(forKey: "adbPath") == nil)

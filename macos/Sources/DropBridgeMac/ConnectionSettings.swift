@@ -94,6 +94,7 @@ struct ForgetConfirmation: View {
 
 struct AddressForm: View {
     @Bindable var model: MenuModel
+    let chooseADB: () -> Void
     private enum Field { case address, code, adb }
     @FocusState private var focus: Field?
 
@@ -145,7 +146,7 @@ struct AddressForm: View {
         Explanation("请选择 Android SDK 中的 platform-tools/adb。留空恢复自动查找。")
         TextField("adb 路径", text: $model.adbPath, prompt: Text("自动查找"))
             .focused($focus, equals: .adb).onSubmit(submit)
-        Button("选择可执行文件…", action: chooseFile).buttonStyle(PanelButton(.secondary))
+        Button("选择可执行文件…", action: chooseADB).buttonStyle(PanelButton(.secondary))
     }
 
     private var submitTitle: String {
@@ -162,19 +163,6 @@ struct AddressForm: View {
         case .pair: model.submitPairing()
         case .manual: model.submitAddress()
         default: break
-        }
-    }
-
-    private func chooseFile() {
-        guard let window = NSApp.keyWindow else { return }
-        let panel = NSOpenPanel()
-        panel.title = "选择 Android SDK 中的 adb"
-        panel.prompt = "选择"
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        panel.beginSheetModal(for: window) { result in
-            guard result == .OK, let url = panel.url else { return }
-            model.adbPath = url.path
         }
     }
 }
