@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use anyhow::anyhow;
 use channel::ChannelMessage;
 use hdl::MDnsDiscovery;
+use mdns_sd::ServiceDaemon;
 use once_cell::sync::Lazy;
 use rand::distr::Alphanumeric;
 use rand::Rng;
@@ -15,7 +16,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
-use crate::hdl::MDnsServer;
+use crate::hdl::{new_lan_mdns_daemon, MDnsServer};
 use crate::manager::TcpServer;
 
 pub mod channel;
@@ -48,17 +49,19 @@ pub mod location_nearby_connections {
 
 static CUSTOM_DOWNLOAD: Lazy<RwLock<Option<PathBuf>>> = Lazy::new(|| RwLock::new(None));
 
-#[derive(Debug)]
 pub struct RQS {
     tracker: Option<TaskTracker>,
     ctoken: Option<CancellationToken>,
     // Discovery token is different than ctoken because he is on his own
     // - can be cancelled while the ctoken is still active
     discovery_ctk: Option<CancellationToken>,
+    mdns_daemon: Option<ServiceDaemon>,
 
     // Used to trigger a change in the mDNS visibility
     pub visibility_sender: Arc<Mutex<watch::Sender<Visibility>>>,
     visibility_receiver: watch::Receiver<Visibility>,
+    reannounce_sender: watch::Sender<u64>,
+    reannounce_receiver: watch::Receiver<u64>,
 
     port_number: Option<u32>,
 
@@ -85,13 +88,17 @@ impl RQS {
         // Define default visibility as per the args inside the new()
         let (visibility_sender, visibility_receiver) = watch::channel(Visibility::Invisible);
         let _ = visibility_sender.send(visibility);
+        let (reannounce_sender, reannounce_receiver) = watch::channel(0u64);
 
         Self {
             tracker: None,
             ctoken: None,
             discovery_ctk: None,
+            mdns_daemon: None,
             visibility_sender: Arc::new(Mutex::new(visibility_sender)),
             visibility_receiver,
+            reannounce_sender,
+            reannounce_receiver,
             port_number,
             message_sender,
         }
@@ -151,12 +158,18 @@ impl RQS {
             return Ok(send_channel.0);
         }
 
+        // Create one shared mDNS daemon restricted to real LAN IPv4 interfaces.
+        let daemon = new_lan_mdns_daemon()?;
+        self.mdns_daemon = Some(daemon.clone());
+
         // Start MDnsServer in own "task"
         let mut mdns = MDnsServer::new(
+            daemon,
             endpoint_id[..4].try_into()?,
             binded_addr.port(),
             self.visibility_sender.clone(),
             self.visibility_receiver.clone(),
+            self.reannounce_receiver.clone(),
         )?;
         let ctk = ctoken.clone();
         tracker.spawn(async move {
@@ -175,14 +188,28 @@ impl RQS {
             .tracker
             .as_ref()
             .ok_or_else(|| anyhow!("The service wasn't first started"))?;
+        let daemon = match &self.mdns_daemon {
+            Some(daemon) => daemon.clone(),
+            None => {
+                let daemon = new_lan_mdns_daemon()?;
+                self.mdns_daemon = Some(daemon.clone());
+                daemon
+            }
+        };
 
         let ctk = CancellationToken::new();
         self.discovery_ctk = Some(ctk.clone());
 
-        let discovery = MDnsDiscovery::new(sender)?;
+        let discovery = MDnsDiscovery::new(daemon, sender)?;
         tracker.spawn(async move { discovery.run(ctk.clone()).await });
 
         Ok(())
+    }
+
+    /// Trigger an immediate unsolicited mDNS re-announcement on active LAN interfaces.
+    pub fn reannounce(&self) {
+        self.reannounce_sender
+            .send_modify(|seq| *seq = seq.wrapping_add(1));
     }
 
     /// TCP or advertisement stopped, including an unexpected task failure.
@@ -219,6 +246,7 @@ impl RQS {
 
         self.ctoken = None;
         self.tracker = None;
+        self.mdns_daemon = None;
     }
 
     // Setting None here will resume the default settings

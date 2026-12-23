@@ -1,5 +1,6 @@
 import AppKit
 import BridgeCore
+import Network
 import Observation
 import SwiftUI
 
@@ -12,6 +13,9 @@ import SwiftUI
     private var sharePicker: NSOpenPanel?
     private var sharePanel: NSPanel?
     private var hideAlert: Task<Void, Never>?
+    private let networkMonitor = NWPathMonitor()
+    private let networkQueue = DispatchQueue(label: "DropBridge.NetworkMonitor")
+    private var sawInitialNetworkPath = false
     private var terminating = false
 
     init(model: MenuModel) {
@@ -44,6 +48,18 @@ import SwiftUI
         let workspace = NSWorkspace.shared.notificationCenter
         workspace.addObserver(self, selector: #selector(sleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
         workspace.addObserver(self, selector: #selector(wake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+        networkMonitor.pathUpdateHandler = { [weak self] path in
+            guard path.status == .satisfied else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if !self.sawInitialNetworkPath {
+                    self.sawInitialNetworkPath = true
+                    return
+                }
+                self.model.quickShare.networkChanged()
+            }
+        }
+        networkMonitor.start(queue: networkQueue)
         model.coordinator.launch()
         observeStatus()
         if model.coordinator.binding == nil {
@@ -246,6 +262,7 @@ import SwiftUI
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard !terminating else { return .terminateLater }
         terminating = true
+        networkMonitor.cancel()
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         adbPicker?.cancel(nil)
         sharePicker?.cancel(nil)

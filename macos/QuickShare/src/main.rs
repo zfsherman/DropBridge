@@ -57,6 +57,10 @@ async fn serve(service: &mut RQS) -> Result<()> {
                 let Some(line) = line else { break; };
                 match serde_json::from_str(&line) {
                     Ok(Command::Quit) => break,
+                    Ok(Command::Announce) => {
+                        service.reannounce();
+                        None
+                    }
                     Ok(command) => bridge.command(command),
                     Err(_) => Some(json!({"type":"error","message":"无法识别快速分享指令。"})),
                 }

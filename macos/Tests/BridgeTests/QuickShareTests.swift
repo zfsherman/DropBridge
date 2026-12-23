@@ -218,6 +218,18 @@ struct QuickShareTests {
         #expect(!model.ready && !model.enabled && model.peers.isEmpty && model.errorMessage != nil)
     }
 
+    @Test func networkChangeTriggersReannounceOnlyWhenReady() {
+        let model = QuickShareModel { transport }
+        model.networkChanged()
+        #expect(transport.commands.isEmpty)
+        model.setEnabled(true)
+        model.networkChanged()
+        #expect(transport.commands == [QuickCommand(op: "announce")])
+        model.sleep()
+        model.networkChanged()
+        #expect(transport.commands == [QuickCommand(op: "announce")])
+    }
+
     @Test func processReadsSplitEventsAndExchangesCommands() async throws {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

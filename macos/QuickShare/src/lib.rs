@@ -32,6 +32,7 @@ pub enum Command {
     Cancel {
         id: String,
     },
+    Announce,
     Quit,
 }
 
@@ -199,6 +200,7 @@ impl Bridge {
                 self.active.as_ref().filter(|t| t.id == id)?;
                 Some(self.cancel()?.event("cancelled"))
             }
+            Command::Announce => None,
             Command::Quit => {
                 self.cancel();
                 None

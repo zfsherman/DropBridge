@@ -86,6 +86,11 @@ struct QuickTransfer: Identifiable, Equatable {
     func sleep() { stop() }
     func wake() { if enabled && session == nil { start() } }
 
+    func networkChanged() {
+        guard enabled, ready else { return }
+        session?.send(QuickCommand(op: "announce"))
+    }
+
     func chooseFiles(for peer: QuickPeer) {
         guard ready, peers.contains(peer), transfer == nil else { return }
         requestFiles?(peer)

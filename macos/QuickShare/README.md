@@ -11,7 +11,7 @@ cargo build --locked --release --target aarch64-apple-darwin --bin DropBridgeQui
 cargo test --locked --workspace --target aarch64-apple-darwin
 ```
 
-运行时只传入一个绝对路径作为保存目录。主程序通过标准输入输出交换按行分隔的 JSON，标准输入关闭会终止服务。命令包括 `send`、`accept`、`reject`、`cancel` 和 `quit`。发送命令使用当前发现列表中的设备 ID 和本地文件路径。确认、拒绝和取消命令必须带有匹配的传输 ID。收到的文本仅在用户确认且传输完成后交给主程序。不将消息内容写到日志。
+运行时只传入一个绝对路径作为保存目录。主程序通过标准输入输出交换按行分隔的 JSON，标准输入关闭会终止服务。命令包括 `send`、`accept`、`reject`、`cancel`、`announce` 和 `quit`。发送命令使用当前发现列表中的设备 ID 和本地文件路径。确认、拒绝和取消命令必须带有匹配的传输 ID。收到的文本仅在用户确认且传输完成后交给主程序。不将消息内容写到日志。
 
 ## 来源及改动
 

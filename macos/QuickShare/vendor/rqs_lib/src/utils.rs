@@ -5,7 +5,7 @@ use anyhow::anyhow;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use bytes::Bytes;
-use get_if_addrs::get_if_addrs;
+use if_addrs::get_if_addrs;
 use hkdf::Hkdf;
 use num_bigint::{BigUint, ToBigInt};
 use p256::elliptic_curve::rand_core::OsRng;
@@ -225,6 +225,12 @@ pub fn get_download_dir() -> PathBuf {
     }
 
     Path::new("/").to_path_buf()
+}
+
+/// RFC 2544 benchmarking space (198.18.0.0/15), commonly used by local proxy TUNs (Surge/Clash).
+pub fn is_benchmarking_ipv4(ip: &Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 198 && (octets[1] & 0xfe) == 18
 }
 
 pub fn is_not_self_ip(ip_address: &Ipv4Addr) -> bool {
