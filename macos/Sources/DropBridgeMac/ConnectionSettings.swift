@@ -64,7 +64,7 @@ extension ConnectionView {
     var privacy: some View {
         PanelBody {
             PanelSymbol("checkmark.shield")
-            Heading("只发给你选中的手机")
+            Heading("文本只会自动同步到已选手机")
             Explanation("开启后，Mac 新复制的文本会覆盖手机剪贴板。连接中断时不缓存，重新连接后不补发。")
             Explanation("不保留正文或历史。跳过带有敏感标记的内容，但未标记的密码和验证码仍可能发送。复制前建议先关闭同步。")
             Explanation("关闭后停止读取新内容，不清空手机剪贴板。已经发出的最后一条仍可能写入。")

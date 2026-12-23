@@ -27,8 +27,9 @@
     <key>NSBonjourServices</key>
     <array>
         <string>_adb-tls-connect._tcp</string>
+        <string>_FC9F5ED42C8A._tcp</string>
     </array>
     <key>NSLocalNetworkUsageDescription</key>
-    <string>DropBridge 需要在同一 Wi-Fi 下查找并连接你选择的 Pixel 6，开启同步后将新复制的文本发送到手机剪贴板。</string>
+    <string>DropBridge 使用局域网发现附近的 Quick Share 设备并收发文件，也可连接你选择的 Pixel 6 同步剪贴板。</string>
 </dict>
 </plist>

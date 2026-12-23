@@ -1,22 +1,33 @@
-# DropBridge 菜单栏剪贴板
+# DropBridge for Mac
 
-首版面向 Apple Silicon Mac（macOS 14 起）和 Pixel 6（Android 17）。在可信 Wi-Fi 下，Mac 把新复制的单项纯文本发送到你选中的手机，粘贴由你在手机上完成。手机无需安装 APK。应用不支持 USB 回退、反向同步或剪贴板历史。
+面向 Apple Silicon Mac（macOS 14 起）。菜单栏里有两个独立的入口。快速分享用于和附近的 Android 设备收发文件。剪贴板同步面向 Pixel 6（Android 17），在可信 Wi-Fi 下将 Mac 新复制的单项纯文本发送到你选中的手机，粘贴由你在手机上完成。两者都不要求安装 DropBridge APK。当前没有 USB 调试回退、反向自动同步或剪贴板历史。
+
+## 快速分享（Quick Share）
+
+1. 让 Mac 和 Android 设备连接到同一可信局域网。在 Mac 菜单栏点 DropBridge 图标，选择「快速分享」，打开「通过 Quick Share 收发文件」。允许应用访问本地网络和下载目录。这个功能不依赖无线调试或剪贴板配对。
+2. **手机发给 Mac**。在 Android 的系统分享菜单中选择「快速分享」，选择这台 Mac。在 Mac 上核对发送设备、四位验证码、文件清单和大小。两端代码相同时点「接收」。60 秒未确认会拒绝请求。弹窗被遮挡时也可以在菜单中处理。
+3. **Mac 发给手机**。让手机进入 Quick Share 接收界面并允许附近设备发现。在 Mac 的「快速分享」列表中选择设备，可一次选择 1 到 100 个文件。核对两端的验证码后在手机上确认。传输时可取消。
+4. 接收的文件保存在 `~/Downloads/DropBridge/`。重名会自动改名，取消或断线会清理未完成的文件，已完整保存的文件保留。收到文本或链接需确认后手动复制，应用不会打开链接或把复制结果自动转发给配对手机。
+
+本机默认不对附近设备可见。开启后其他设备可以看到本机名称。关闭开关或退出应用会停止发现和接收，下次启动仍为关闭。一次处理一笔传输。仅使用 IPv4 局域网和 Bonjour 发现，未启用蓝牙或 Wi-Fi 直连。若设备列表为空，请检查本地网络权限、对方的接收界面和可见范围，以及路由器是否隔离客户端或阻止组播。部分手机的系统实现可能不支持这种局域网发现方式。
 
 ## 本机构建
 
-在仓库根目录运行。需要已有的 Swift 6 与 macOS SDK、JDK 17 或更高版本、Android SDK Platform 36 和 Build Tools 36.0.0。脚本不会下载或升级工具，也不连接设备。
+在仓库根目录运行。需要已有的 Swift 6 与 macOS SDK、Rust 与 Cargo（Apple Silicon 目标）、protoc、JDK 17 或更高版本、Android SDK Platform 36 和 Build Tools 36.0.0。首次构建时 Cargo 会下载锁定的依赖。脚本不安装开发工具，也不连接手机。
 
 ```sh
 set -eu
 swift test --package-path macos
+cargo test --locked --manifest-path macos/QuickShare/Cargo.toml --workspace --target aarch64-apple-darwin
 bash macos/scripts/test-agent.sh
 bash macos/scripts/package.sh
 codesign --verify --deep --strict --verbose=2 output/macos/DropBridge.app
 ```
 
 - `test-agent.sh` 在临时目录编译正式助手，用主机 JVM 和模拟设备验证协议、锁屏、心跳和写入确认，并检查 SDK 桩环境中的初始化失败输出。它不操作系统剪贴板，不能验证手机的系统服务。
-- `package.sh` 构建 Swift Release 和 Android DEX，用仓库的 `resources/icon.png` 生成图标，检查入口与摘要并进行本机临时签名。成功后替换 `output/macos/DropBridge.app`。此包仅供本机验证，未经发布签名或公证。
-- 只构建助手可用 `bash macos/scripts/build-agent.sh`，产物位于 `output/macos/agent/`。打包时会从源码重新构建。应用读取 `Contents/Resources/ClipboardAgent.jar` 和同目录的 `ClipboardAgent.jar.sha256`，摘要为单行 64 位小写十六进制，末尾有一个 LF。直接运行 SwiftPM 裸可执行文件缺少这些资源。
+- `package.sh` 构建 Swift Release、Quick Share 助手和 Android DEX，用仓库的 `resources/icon.png` 生成图标，检查入口与摘要并进行本机临时签名。成功后替换 `output/macos/DropBridge.app`。此包仅供本机验证，未经发布签名或公证。
+- [Quick Share 助手](QuickShare/README.md)独立运行。包内的 `Contents/Helpers/DropBridgeQuickShare` 单独签名，`Contents/Resources/` 中附有助手的 GPL 许可和源码归档。
+- 只构建剪贴板助手可用 `bash macos/scripts/build-agent.sh`，产物位于 `output/macos/agent/`。打包时会从源码重新构建。应用读取 `Contents/Resources/ClipboardAgent.jar` 和同目录的 `ClipboardAgent.jar.sha256`，摘要为单行 64 位小写十六进制，末尾有一个 LF。直接运行 SwiftPM 裸可执行文件缺少这些资源。
 
 工具路径可按本机环境覆盖。
 
@@ -27,7 +38,7 @@ codesign --verify --deep --strict --verbose=2 output/macos/DropBridge.app
 | `ANDROID_PLATFORM` | `android-36`，对应 SDK 的 `platforms/` 子目录 |
 | `ANDROID_BUILD_TOOLS` | `36.0.0`，对应 SDK 的 `build-tools/` 子目录，包含 `d8` 和 `dexdump` |
 
-## 连接与暂停
+## 剪贴板同步的连接与暂停
 
 1. 打开 `output/macos/DropBridge.app`，从菜单栏进入连接流程。运行时需要现有的 Android Platform Tools，找不到时可选择已安装的 `adb`。按系统提示允许本地网络和剪贴板访问。
 2. 在可信 Wi-Fi 上打开 Pixel 6 的无线调试。应用通过 Bonjour 查找 `_adb-tls-connect._tcp`，也可输入手机显示的连接地址。初次授权时，在手机打开「使用配对码配对设备」，输入弹窗中的配对地址与六位码。配对端口与连接端口各自独立。

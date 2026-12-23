@@ -6,10 +6,11 @@ import Observation
 /// input independent of discovery, heartbeats and delivery updates.
 @MainActor @Observable final class MenuModel {
     enum Page {
-        case home, manual, pair, settings, privacy, adb, forget
+        case home, quickShare, manual, pair, settings, privacy, adb, forget
     }
 
     let coordinator: Coordinator
+    let quickShare = QuickShareModel()
     private let defaults: UserDefaults
     private var path: [Page] = []
     var page: Page { path.last ?? .home }

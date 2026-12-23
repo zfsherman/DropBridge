@@ -19,7 +19,7 @@ trap cleanup EXIT
 bundle="$work/DropBridge.app"
 contents="$bundle/Contents"
 resources="$contents/Resources"
-mkdir -p "$contents/MacOS" "$resources"
+mkdir -p "$contents/MacOS" "$contents/Helpers" "$resources"
 install -m 0644 "$macos_dir/Resources/Info.plist" "$contents/Info.plist"
 plutil -lint "$contents/Info.plist"
 
@@ -27,6 +27,24 @@ swift build --package-path "$macos_dir" -c release --product DropBridgeMac
 bin="$(swift build --package-path "$macos_dir" -c release --show-bin-path)"
 install -m 0755 "$bin/DropBridgeMac" "$contents/MacOS/"
 build_agent "$work/agent" "$resources"
+
+# The Swift app and the independent Quick Share helper must have the same
+# architecture even when cargo itself is running under Rosetta.
+quick="$macos_dir/QuickShare"
+case "$(lipo -archs "$contents/MacOS/DropBridgeMac")" in
+    arm64) target=aarch64-apple-darwin ;;
+    x86_64) target=x86_64-apple-darwin ;;
+    *) echo "无法确定快速分享助手的目标架构" >&2; exit 1 ;;
+esac
+cargo build --locked --release --manifest-path "$quick/Cargo.toml" \
+    --target "$target" --target-dir "$quick/target" --bin DropBridgeQuickShare
+helper="$contents/Helpers/DropBridgeQuickShare"
+install -m 0755 "$quick/target/$target/release/DropBridgeQuickShare" "$helper"
+codesign --force --sign - --timestamp=none --identifier local.dropbridge.DropBridgeMac.QuickShare "$helper"
+install -m 0644 "$quick/vendor/rqs_lib/LICENSE" "$resources/QuickShare-LICENSE.txt"
+COPYFILE_DISABLE=1 tar -czf "$resources/QuickShare-source.tar.gz" -C "$quick" \
+    README.md Cargo.toml Cargo.lock src tests vendor/rqs_lib/{Cargo.toml,LICENSE,build.rs,src} \
+    vendor/sys_metrics/{Cargo.toml,src} -C "$root" LICENSE-MIT LICENSE-APACHE
 
 iconset="$work/DropBridge.iconset"
 mkdir "$iconset"
@@ -48,3 +66,4 @@ fi
 mv "$bundle" "$app"
 printf '产物目录 %s\n应用 %s\n助手 %s/Contents/Resources/ClipboardAgent.jar\n摘要 %s/Contents/Resources/ClipboardAgent.jar.sha256\n' \
     "$output" "$app" "$app" "$app"
+printf '快速分享助手 %s/Contents/Helpers/DropBridgeQuickShare\n助手源码 %s/Contents/Resources/QuickShare-source.tar.gz\n' "$app" "$app"

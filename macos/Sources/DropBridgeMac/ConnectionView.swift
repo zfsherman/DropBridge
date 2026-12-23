@@ -50,7 +50,17 @@ struct ConnectionView: View {
 
     @ViewBuilder private var content: some View {
         switch model.page {
-        case .home: home
+        case .home:
+            home
+            PanelRule()
+            QuickShareLink(model: model)
+            switch coordinator.state {
+            case .disabled, .ready, .locked:
+                PanelRule()
+                footer
+            default: EmptyView()
+            }
+        case .quickShare: QuickSharePage(model: model.quickShare, icon: icon)
         case .settings: settings
         case .privacy: privacy
         case .manual, .pair, .adb: AddressForm(model: model, chooseADB: chooseADB)
@@ -70,6 +80,7 @@ struct ConnectionView: View {
             case .blocked: return "连接手机"
             default: return nil
             }
+        case .quickShare: return "快速分享"
         case .settings: return "连接设置"
         case .privacy: return "同步与隐私"
         case .manual: return "手动连接"
@@ -144,8 +155,6 @@ struct ConnectionView: View {
             }
         }
         .padding(.horizontal, 18)
-        PanelRule()
-        footer
     }
 
     private func activityRow(_ title: String, detail: String, symbol: String, color: Color) -> some View {

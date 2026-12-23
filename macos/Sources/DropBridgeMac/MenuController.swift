@@ -8,6 +8,9 @@ import SwiftUI
     private let popover = NSPopover()
     private lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     private var adbPicker: NSOpenPanel?
+    private var sharePicker: NSOpenPanel?
+    private var sharePanel: NSPanel?
+    private var hideAlert: Task<Void, Never>?
     private var terminating = false
 
     init(model: MenuModel) {
@@ -18,6 +21,12 @@ import SwiftUI
         installShortcuts()
         statusItem.button?.target = self
         statusItem.button?.action = #selector(togglePanel)
+        let icon = appIcon.copy() as? NSImage
+        icon?.size = NSSize(width: 20, height: 20)
+        icon?.isTemplate = false
+        statusItem.button?.image = icon
+        model.quickShare.requestFiles = { [weak self] peer in self?.chooseFiles(for: peer) }
+        model.quickShare.refreshAlert = { [weak self] in self?.refreshAlert() }
         popover.behavior = .transient
         popover.animates = false
         popover.delegate = self
@@ -78,16 +87,12 @@ import SwiftUI
     }
 
     private func observeStatus() {
-        let state = withObservationTracking {
-            model.coordinator.state
+        let title = withObservationTracking {
+            "DropBridge，" + model.coordinator.state.statusTitle
+                + (model.quickShare.ready ? "，快速分享已开启" : "")
         } onChange: { [weak self] in
             Task { @MainActor in self?.observeStatus() }
         }
-        let title = "DropBridge，" + state.statusTitle
-        let image = NSImage(systemSymbolName: state.statusSymbol, accessibilityDescription: title)
-            ?? NSImage(systemSymbolName: "clipboard", accessibilityDescription: title)
-        image?.isTemplate = true
-        statusItem.button?.image = image
         statusItem.button?.setAccessibilityLabel(title)
         statusItem.button?.toolTip = title
     }
@@ -100,9 +105,13 @@ import SwiftUI
     private func showPanel() {
         guard !terminating, let button = statusItem.button else { return }
         NSApp.activate()
-        if let adbPicker {
-            adbPicker.makeKeyAndOrderFront(nil)
+        if let picker = adbPicker ?? sharePicker {
+            picker.makeKeyAndOrderFront(nil)
             return
+        }
+        if sharePanel?.isVisible == true {
+            sharePanel?.orderOut(nil)
+            if model.page != .quickShare { model.open(.quickShare) }
         }
         if !popover.isShown {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
@@ -140,16 +149,77 @@ import SwiftUI
         }
     }
 
+    private func chooseFiles(for peer: QuickPeer) {
+        guard !terminating, sharePicker == nil, model.page == .quickShare else { return }
+        let picker = NSOpenPanel()
+        picker.title = "发送到 \(peer.name)"
+        picker.prompt = "发送"
+        picker.canChooseDirectories = false
+        picker.allowsMultipleSelection = true
+        sharePicker = picker
+        popover.close()
+        NSApp.activate()
+        picker.begin { [weak self] response in
+            guard let self, let picker = sharePicker else { return }
+            sharePicker = nil
+            guard !terminating else { return }
+            if response == .OK { model.quickShare.send(picker.urls, to: peer) }
+            DispatchQueue.main.async { [weak self] in self?.showPanel() }
+        }
+    }
+
+    // Present incoming requests without activating DropBridge or taking keyboard focus.
+    private func refreshAlert() {
+        hideAlert?.cancel()
+        sharePanel?.orderOut(nil)
+        sharePanel = nil
+        guard !terminating, let item = model.quickShare.transfer, item.incoming,
+              item.phase != .rejected, item.phase != .cancelled,
+              !(popover.isShown && model.page == .quickShare),
+              let screen = statusItem.button?.window?.screen ?? NSScreen.main else { return }
+        let view = NSHostingView(rootView: QuickShareAlert(model: model.quickShare, icon: appIcon))
+        let size = view.fittingSize
+        let area = screen.visibleFrame
+        var rect = NSRect(x: area.maxX - size.width - 16, y: area.maxY - size.height - 14,
+                          width: size.width, height: size.height)
+        if popover.isShown, let menu = popover.contentViewController?.view.window?.frame,
+           menu.intersects(rect) {
+            rect.origin.x = max(area.minX + 8, menu.minX - size.width - 12)
+        }
+        let panel = NSPanel(contentRect: rect, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.isOpaque = false
+        panel.backgroundColor = .clear
+        panel.hasShadow = true
+        panel.level = .floating
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient]
+        panel.contentView = view
+        panel.orderFrontRegardless()
+        sharePanel = panel
+        if !item.isActive {
+            hideAlert = Task { [weak self] in
+                do { try await Task.sleep(for: .seconds(8)) } catch { return }
+                self?.sharePanel?.orderOut(nil)
+                self?.sharePanel = nil
+            }
+        }
+    }
+
     func popoverDidClose(_ notification: Notification) {
         model.clearSensitiveInput()
+        if model.quickShare.transfer?.phase == .offer { refreshAlert() }
     }
 
     @objc private func sleep(_ notification: Notification) {
+        sharePicker?.cancel(nil)
+        model.quickShare.sleep()
         model.clearSensitiveInput()
         model.coordinator.sleep()
     }
 
     @objc private func wake(_ notification: Notification) {
+        model.quickShare.wake()
         model.coordinator.wake()
     }
 
@@ -158,6 +228,8 @@ import SwiftUI
         terminating = true
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         adbPicker?.cancel(nil)
+        sharePicker?.cancel(nil)
+        model.quickShare.setEnabled(false)
         popover.close()
         Task {
             await model.coordinator.quit()

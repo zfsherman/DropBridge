@@ -5,7 +5,7 @@ extension ConnectionView {
     var firstConnection: some View {
         PanelBody {
             DeviceRoute(name: name, mode: .offline).padding(.bottom, 8)
-            Heading("连接 Android 手机")
+            Heading("连接 Android 手机以同步文本")
             Explanation("让 Mac 和手机连到同一个可信 Wi-Fi。")
             PanelRule()
             HStack(alignment: .top, spacing: 9) {
