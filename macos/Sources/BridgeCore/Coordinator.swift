@@ -1,0 +1,341 @@
+import Foundation
+import Observation
+
+/// Owns the binding and every transition that can grant access to the pasteboard.
+/// Transport callbacks may outlive their connection, so each is scoped to a generation.
+@MainActor @Observable public final class Coordinator: SyncControl {
+    public private(set) var state: LinkState = .unbound
+    public private(set) var binding: Binding?
+    public private(set) var candidates: [Candidate] = []
+    public private(set) var proposed: Binding?
+    public private(set) var delivery: Delivery = .waiting
+    public private(set) var retryIn: Int?
+
+    private let link: any PhoneLink
+    private let source: any TextSource
+    private let store: any BindingStore
+    private let automaticTimers: Bool
+    private var session: Session?
+    private var locked = false
+    private var changeCount = 0
+    private var generation = UUID()
+    private var seq: UInt64 = 0
+    private var pending: TextFrame?
+    private var failures = 0
+    private var sleeping = false
+    private var terminating = false
+
+    @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private var timer: Task<Void, Never>?
+    @ObservationIgnored private var reader: Task<Void, Never>?
+    @ObservationIgnored private var sender: Task<Void, Never>?
+    @ObservationIgnored private var monitor: Task<Void, Never>?
+    @ObservationIgnored private var closing: Task<Void, Never>?
+
+    public init(link: any PhoneLink, source: any TextSource, store: any BindingStore,
+                automaticTimers: Bool = true) {
+        self.link = link
+        self.source = source
+        self.store = store
+        self.automaticTimers = automaticTimers
+    }
+
+    public func launch() {
+        do { binding = try store.load() }
+        catch { state = .blocked(.storage); return }
+        retry()
+    }
+
+    public func retry() {
+        guard !sleeping, !terminating else { return }
+        guard let binding else { reset(); state = .unbound; return }
+        guard binding.autoSync else { reset(); state = .disabled; return }
+        search()
+    }
+
+    public func search() {
+        guard !sleeping, !terminating, binding?.autoSync != false else { return }
+        reset()
+        state = .searching
+        let stamp = generation
+        let priorClose = closing
+        operation = Task { [weak self, link] in
+            await priorClose?.value
+            guard !Task.isCancelled else { return }
+            let stream = await link.discover()
+            for await list in stream {
+                guard let self, self.generation == stamp else { return }
+                self.candidates = list
+                if let target = self.binding?.deviceID,
+                   let item = list.first(where: { $0.hint == target }) {
+                    self.choose(item.endpoint)
+                    return
+                }
+            }
+        }
+        schedule(seconds: 8) { model in
+            if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
+        }
+    }
+
+    /// Manual endpoint or deliberate selection. The authenticated identity is checked again.
+    public func choose(_ endpoint: Endpoint) {
+        guard !terminating, !sleeping, binding?.autoSync != false else { return }
+        reset()
+        state = .connecting
+        let stamp = generation, expected = binding?.deviceID, priorClose = closing
+        operation = Task { [weak self, link] in
+            await priorClose?.value
+            guard !Task.isCancelled else { return }
+            do {
+                let connected = try await link.connect(endpoint, expectedID: expected)
+                guard let self, self.generation == stamp else {
+                    await link.close(connected)
+                    return
+                }
+                self.accept(connected)
+            } catch {
+                guard let self, self.generation == stamp else { return }
+                self.fail(error as? Problem ?? .network)
+            }
+        }
+        schedule(seconds: 25) { $0.fail(.timeout) }
+    }
+
+    public func pair(_ request: PairRequest) {
+        guard !terminating, !sleeping, binding?.autoSync != false else { return }
+        reset()
+        state = .connecting
+        let stamp = generation, priorClose = closing
+        operation = Task { [weak self, link] in
+            await priorClose?.value
+            guard !Task.isCancelled else { return }
+            do {
+                try await link.pair(request)
+                guard let self, self.generation == stamp else { return }
+                self.search()
+            } catch {
+                guard let self, self.generation == stamp else { return }
+                self.fail(error as? Problem ?? .pairing)
+            }
+        }
+        schedule(seconds: 35) { $0.fail(.pairing) }
+    }
+
+    public func cancel() {
+        reset()
+        if binding != nil { setAutoSync(false) }
+        else { state = .unbound }
+    }
+
+    private func accept(_ connected: Session) {
+        timer?.cancel()
+        session = connected
+        guard !connected.deviceID.isEmpty, !connected.label.isEmpty,
+              binding == nil || binding?.deviceID == connected.deviceID else {
+            fail(.identity)
+            return
+        }
+        locked = connected.locked
+        let stamp = generation
+        monitor = Task { [weak self] in
+            for await event in connected.events {
+                guard let self, self.generation == stamp else { return }
+                switch event {
+                case .disconnected(let problem): self.fail(problem); return
+                case .locked(let value): self.lockChanged(value)
+                }
+            }
+            guard let self, self.generation == stamp else { return }
+            self.fail(.network)
+        }
+        if binding == nil {
+            proposed = Binding(deviceID: connected.deviceID, label: connected.label, autoSync: false)
+            state = .confirming
+        } else {
+            beginReading()
+        }
+    }
+
+    public func confirm(autoSync: Bool) {
+        guard state == .confirming, let proposed, session?.deviceID == proposed.deviceID else { return }
+        binding = proposed
+        self.proposed = nil
+        setAutoSync(autoSync)
+    }
+
+    public func setAutoSync(_ enabled: Bool) {
+        guard var value = binding, !terminating else { return }
+        if !enabled { reset() }
+        value.autoSync = enabled
+        do {
+            try store.save(value)
+            binding = value
+        } catch {
+            reset()
+            try? store.remove()
+            binding = nil
+            state = .blocked(.storage)
+            return
+        }
+        if !enabled { state = .disabled }
+        else if session == nil { retry() }
+        else if state == .confirming { beginReading() }
+    }
+
+    public func forget() {
+        reset()
+        binding = nil
+        do { try store.remove(); state = .unbound }
+        catch { state = .blocked(.storage) }
+    }
+
+    public func sleep() {
+        sleeping = true
+        reset()
+        state = .asleep
+    }
+
+    public func wake() {
+        guard sleeping else { return }
+        sleeping = false
+        retry()
+    }
+
+    public func quit() async {
+        terminating = true
+        reset()
+        state = .disabled
+        await closing?.value
+        await link.shutdown()
+    }
+
+    private func lockChanged(_ value: Bool) {
+        guard value != locked else { return }
+        locked = value
+        guard binding?.autoSync == true else { return }
+        // Close rather than keep a potentially pending write across the lock boundary.
+        if value && sender != nil { fail(.network); return }
+        if value { stopReading(); state = .locked }
+        else { beginReading() }
+    }
+
+    private func beginReading() {
+        guard !terminating, !sleeping, binding?.autoSync == true, session != nil else { return }
+        failures = 0
+        if locked { state = .locked; return }
+        changeCount = source.baseline()
+        delivery = .waiting
+        state = .ready
+        guard automaticTimers else { return }
+        reader?.cancel()
+        reader = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+                guard let self else { return }
+                self.poll()
+            }
+        }
+    }
+
+    func poll() {
+        guard state == .ready, let session else { return }
+        let stamp = generation
+        let sample = source.snapshot(ifChangedSince: changeCount)
+        guard stamp == generation, state == .ready else { return }
+        if sample == .unchanged { return }
+        pending = nil
+        seq &+= 1
+        switch sample {
+        case .unchanged: return
+        case .changedDuringRead: delivery = .waiting
+        case .skipped(let count, let reason):
+            changeCount = count
+            delivery = .skipped(reason)
+        case .denied: fail(.permission)
+        case .text(let count, let value):
+            changeCount = count
+            guard !value.isEmpty else { delivery = .skipped(.empty); return }
+            guard value.utf8.count <= 65536 else { delivery = .skipped(.tooLarge); return }
+            pending = TextFrame(session: session.id, seq: seq, text: value)
+            delivery = .sending
+            flush()
+        }
+    }
+
+    private func flush() {
+        guard state == .ready, let session, sender == nil, let frame = pending else { return }
+        pending = nil
+        guard source.baseline() == changeCount else { delivery = .waiting; return }
+        let stamp = generation
+        sender = Task { [weak self, link] in
+            guard !Task.isCancelled, self?.generation == stamp else { return }
+            do {
+                let ack = try await link.write(frame, in: session)
+                guard let self, self.generation == stamp else { return }
+                guard ack.seq == frame.seq, ack.session == frame.session else { self.fail(.write); return }
+                self.sender = nil
+                if self.seq == frame.seq { self.delivery = .sent(Date()) }
+                self.flush()
+            } catch {
+                guard let self, self.generation == stamp else { return }
+                self.fail(error as? Problem ?? .write)
+            }
+        }
+    }
+
+    private func fail(_ problem: Problem) {
+        let uncertain = sender != nil
+        reset()
+        if uncertain { delivery = .unknown }
+        guard binding?.autoSync == true,
+              [.notFound, .timeout, .network, .write].contains(problem) else {
+            state = .blocked(problem)
+            return
+        }
+        state = .interrupted
+        let delay = [2, 5, 15, 30][min(failures, 3)]
+        failures += 1
+        retryIn = delay
+        schedule(seconds: delay) { $0.retry() }
+    }
+
+    private func schedule(seconds: Int, action: @escaping @MainActor (Coordinator) -> Void) {
+        guard automaticTimers else { return }
+        let stamp = generation
+        timer?.cancel()
+        timer = Task { [weak self] in
+            do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+            guard let self, self.generation == stamp else { return }
+            action(self)
+        }
+    }
+
+    private func stopReading() {
+        reader?.cancel()
+        reader = nil
+        sender?.cancel()
+        sender = nil
+        pending = nil
+        delivery = .waiting
+    }
+
+    private func reset() {
+        generation = UUID()
+        stopReading()
+        timer?.cancel()
+        monitor?.cancel()
+        operation?.cancel()
+        retryIn = nil
+        proposed = nil
+        candidates = []
+        if let old = session {
+            let prior = closing
+            closing = Task { [link] in
+                await prior?.value
+                await link.close(old)
+            }
+        }
+        session = nil
+    }
+}

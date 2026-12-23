@@ -1,0 +1,139 @@
+import Foundation
+import Testing
+@testable import BridgeCore
+
+@MainActor
+struct CoordinatorTests {
+    let source = TestSource()
+    let store = TestStore()
+    let link = TestLink()
+
+    func model() -> Coordinator {
+        Coordinator(link: link, source: source, store: store, automaticTimers: false)
+    }
+
+    func until(_ condition: () async -> Bool) async throws {
+        let limit = ContinuousClock.now.advanced(by: .seconds(2))
+        while !(await condition()) {
+            guard ContinuousClock.now < limit else { throw Problem.timeout }
+            await Task.yield()
+        }
+    }
+
+    func connected() async throws -> Coordinator {
+        let m = model()
+        m.choose(TestLink.endpoint)
+        try await until { m.state == .confirming }
+        m.poll()
+        #expect(source.reads == 0)
+        m.confirm(autoSync: true)
+        #expect(m.state == .ready)
+        return m
+    }
+
+    @Test func relaunchRemembersBothChoices() async throws {
+        let first = try await connected()
+        await first.quit()
+        source.copy("A")
+        let next = model()
+        next.launch()
+        try await until { next.state == .ready }
+        next.poll()
+        source.copy("B")
+        next.poll()
+        try await until { await link.writes == ["B"] }
+        next.setAutoSync(false)
+        await link.reply()
+        await next.quit()
+        let third = model()
+        third.launch()
+        let reads = source.reads
+        source.copy("C")
+        third.poll()
+        #expect(third.state == .disabled)
+        #expect(reads == source.reads)
+        #expect(await link.writes == ["B"])
+        third.forget()
+        #expect(store.saved == nil)
+        await third.quit()
+    }
+
+    @Test func coalescesAndSkipsNewerSensitiveItem() async throws {
+        let m = try await connected()
+        source.copy("A"); m.poll()
+        try await until { await link.writes == ["A"] }
+        source.copy("B"); m.poll()
+        source.copy("C"); m.poll()
+        await link.reply()
+        try await until { await link.writes == ["A", "C"] }
+        source.copy("D"); m.poll()
+        source.version += 1
+        source.sample = .skipped(count: source.version, reason: .sensitive)
+        m.poll()
+        await link.reply()
+        #expect(m.delivery == .skipped(.sensitive))
+        source.copy("E"); m.poll()
+        try await until { await link.writes == ["A","C","E"] }
+        await m.quit()
+    }
+
+    @Test func lockAndReconnectResetBaseline() async throws {
+        let m = try await connected()
+        await link.signal(.locked(true))
+        try await until { m.state == .locked }
+        source.copy("while locked"); m.poll()
+        #expect(source.reads == 0)
+        await link.signal(.locked(false))
+        try await until { m.state == .ready }
+        m.poll()
+        await link.signal(.disconnected(.network))
+        try await until { m.state == .interrupted }
+        #expect(m.retryIn == 2)
+        source.copy("offline")
+        m.retry()
+        try await until { m.state == .ready }
+        m.poll()
+        source.copy("fresh"); m.poll()
+        try await until { await link.writes == ["fresh"] }
+        m.setAutoSync(false)
+        await link.reply()
+        m.setAutoSync(true)
+        try await until { m.state == .ready }
+        #expect(m.delivery == .waiting)
+        await m.quit()
+    }
+
+    @Test func deviceMismatchAndFailedSaveStopReading() async throws {
+        let m = try await connected()
+        m.sleep()
+        await link.changeTarget()
+        m.wake()
+        try await until { m.state == .blocked(.identity) }
+        source.copy("private"); m.poll()
+        #expect(source.reads == 0)
+        store.failSave = true
+        m.setAutoSync(false)
+        #expect(m.state == .blocked(.storage))
+        #expect(store.saved == nil)
+        await m.quit()
+    }
+
+    @Test func privateBindingFileAndCorruptInput() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = FileBindingStore(directory: dir)
+        var binding = Binding(deviceID: "abc", label: "My Pixel", autoSync: true)
+        try store.save(binding)
+        #expect(try store.load() == binding)
+        binding.autoSync = false
+        try store.save(binding)
+        #expect(try store.load() == binding)
+        let file = dir.appendingPathComponent("device.json")
+        let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect(attributes[.posixPermissions] as? Int == 0o600)
+        try Data([255]).write(to: file)
+        #expect(throws: (any Error).self) { try store.load() }
+        try store.remove()
+        #expect(try store.load() == nil)
+    }
+}
