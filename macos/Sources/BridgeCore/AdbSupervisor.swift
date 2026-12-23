@@ -6,6 +6,7 @@ import Foundation
 public final class AdbSupervisor {
     typealias Launch = @Sendable (URL, UInt16, Pipe, Pipe, DispatchSemaphore) throws -> Void
     private static let flag = "--dropbridge-adb-supervisor"
+    private static let terminationSignals = [SIGTERM, SIGINT, SIGHUP]
     private static let ready = Array("OK\n".utf8)
     private let lifetime = Pipe()
     private let status = Pipe()
@@ -19,8 +20,12 @@ public final class AdbSupervisor {
         guard args.dropFirst().first == flag else { return false }
         guard args.count == 4, args[2].hasPrefix("/"), let port = UInt16(args[3]),
               isPipe(STDIN_FILENO), isPipe(STDOUT_FILENO) else { return true }
+        // If the whole app receives a termination signal, the monitor must
+        // still unwind and reap its child. Never change signal handling in the UI.
+        _ = setsid()
+        for sig in terminationSignals { signal(sig, SIG_IGN) }
         try? supervise(executable: URL(fileURLWithPath: args[2]), port: port,
-                       control: STDIN_FILENO, status: STDOUT_FILENO)
+                       control: STDIN_FILENO, status: STDOUT_FILENO, watchSignals: true)
         return true
     }
 
@@ -86,12 +91,20 @@ public final class AdbSupervisor {
 
     /// This path runs in the monitor. Only fd 3 reaches the server, never the
     /// app's lifetime pipe or its status pipe. No daemonization or port-based kill.
-    static func supervise(executable: URL, port: UInt16, control: Int32, status: Int32) throws {
+    static func supervise(executable: URL, port: UInt16, control: Int32, status: Int32,
+                          watchSignals: Bool = false) throws {
         guard port > 1024, port != 5037, fcntl(status, F_SETNOSIGPIPE, 1) == 0 else { throw Problem.network }
         try checkOpen(control)
         let queue = kqueue()
         guard queue >= 0 else { throw Problem.network }
         defer { Darwin.close(queue) }
+        if watchSignals {
+            for sig in terminationSignals {
+                var event = kevent64_s(ident: UInt64(sig), filter: Int16(EVFILT_SIGNAL),
+                                       flags: UInt16(EV_ADD), fflags: 0, data: 0, udata: 0, ext: (0, 0))
+                guard kevent64(queue, &event, 1, nil, 0, 0, nil) == 0 else { throw Problem.network }
+            }
+        }
         let reply = Pipe()
         let pid = try spawn(executable, port, reply.fileHandleForWriting.fileDescriptor)
         defer { reap(pid) }
@@ -119,7 +132,12 @@ public final class AdbSupervisor {
         defer { posix_spawn_file_actions_destroy(&actions) }
         guard posix_spawnattr_init(&attributes) == 0 else { throw Problem.network }
         defer { posix_spawnattr_destroy(&attributes) }
-        guard posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)) == 0,
+        var defaults = sigset_t()
+        sigemptyset(&defaults)
+        for sig in terminationSignals { sigaddset(&defaults, sig) }
+        let flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT) | Int16(POSIX_SPAWN_SETSIGDEF)
+        guard posix_spawnattr_setsigdefault(&attributes, &defaults) == 0,
+              posix_spawnattr_setflags(&attributes, flags) == 0,
               posix_spawn_file_actions_addopen(&actions, 0, "/dev/null", O_RDONLY, 0) == 0,
               posix_spawn_file_actions_addopen(&actions, 1, "/dev/null", O_WRONLY, 0) == 0,
               posix_spawn_file_actions_addopen(&actions, 2, "/dev/null", O_WRONLY, 0) == 0,
@@ -143,27 +161,36 @@ public final class AdbSupervisor {
     }
 
     private static func reap(_ pid: pid_t) {
-        let queue = kqueue()
-        defer { if queue >= 0 { Darwin.close(queue) } }
-        func collected() -> Bool {
+        func collected(_ options: Int32) -> Bool {
             var status: Int32 = 0
             var result: pid_t
-            repeat { result = waitpid(pid, &status, WNOHANG) }
+            repeat { result = waitpid(pid, &status, options) }
             while result == -1 && errno == EINTR
             return result != 0
         }
-        for signal in [SIGTERM, SIGKILL] {
-            // Never signal a PID once it is no longer our unreaped child.
-            guard !collected() else { return }
-            var change = childExit(pid)
-            let watched = kevent64(queue, &change, 1, nil, 0, 0, nil) == 0
-            _ = kill(pid, signal)
-            if watched {
-                var event = kevent64_s()
-                var limit = timespec(tv_sec: 0, tv_nsec: 400_000_000)
-                _ = kevent64(queue, nil, 0, &event, 1, 0, &limit)
+        guard !collected(WNOHANG) else { return }
+        let queue = kqueue()
+        defer { if queue >= 0 { Darwin.close(queue) } }
+        var change = childExit(pid)
+        let watched = queue >= 0 && kevent64(queue, &change, 1, nil, 0, 0, nil) == 0
+        _ = kill(pid, SIGTERM)
+        if watched {
+            var event = kevent64_s()
+            let deadline = ContinuousClock.now + .milliseconds(400)
+            while let ms = try? deadline.remainingMilliseconds() {
+                var limit = timespec(tv_sec: 0, tv_nsec: Int(ms) * 1_000_000)
+                let count = kevent64(queue, nil, 0, &event, 1, 0, &limit)
+                if count < 0 && errno == EINTR { continue }
+                if count == 1, event.fflags & UInt32(NOTE_EXIT) != 0 {
+                    // NOTE_EXIT can precede waitpid(WNOHANG) reporting a zombie.
+                    _ = collected(0)
+                    return
+                }
+                break
             }
         }
-        _ = collected()
+        guard !collected(WNOHANG) else { return }
+        _ = kill(pid, SIGKILL)
+        _ = collected(0)
     }
 }

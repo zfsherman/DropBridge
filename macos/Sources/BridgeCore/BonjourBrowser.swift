@@ -122,9 +122,9 @@ enum Advertisement {
             ref, _, _, error, _, host, port, size, txt, ctx in
             guard let ctx else { return }
             let scanner = Unmanaged<BonjourBrowser>.fromOpaque(ctx).takeUnretainedValue()
-            guard scanner.accept(error, lookup: true), let host, let ref,
-                  var record = scanner.services.removeValue(forKey: ref) else { return }
+            guard let ref, var record = scanner.services.removeValue(forKey: ref) else { return }
             defer { DNSServiceRefDeallocate(ref) }
+            guard scanner.accept(error, lookup: true), let host else { return }
             record.port = UInt16(bigEndian: port)
             if let txt, size > 0 {
                 record.txt = NetService.dictionary(fromTXTRecord: Data(bytes: txt, count: Int(size)))
@@ -132,8 +132,7 @@ enum Advertisement {
             scanner.lookup(record, host: String(cString: host))
         }, context)
         guard accept(error, lookup: true), let ref else { return }
-        services[ref] = Record(key: key)
-        _ = accept(DNSServiceSetDispatchQueue(ref, .main))
+        track(ref, record: Record(key: key))
     }
 
     private func lookup(_ record: Record, host: String) {
@@ -142,8 +141,14 @@ enum Advertisement {
             ref, flags, _, error, _, addr, _, ctx in
             guard let ctx else { return }
             let scanner = Unmanaged<BonjourBrowser>.fromOpaque(ctx).takeUnretainedValue()
-            guard scanner.accept(error, lookup: true), let ref, let record = scanner.services[ref],
-                  let addr, addr.pointee.sa_family == AF_INET else { return }
+            guard let ref, let record = scanner.services[ref] else { return }
+            guard scanner.accept(error, lookup: true) else {
+                scanner.services[ref] = nil
+                DNSServiceRefDeallocate(ref)
+                scanner.publish()
+                return
+            }
+            guard let addr, addr.pointee.sa_family == AF_INET else { return }
             let ip = UnsafeRawPointer(addr).loadUnaligned(as: sockaddr_in.self).sin_addr
             let host = withUnsafeBytes(of: ip.s_addr) { $0.map(String.init).joined(separator: ".") }
             let endpoint = Endpoint(host: host, port: record.port)
@@ -155,8 +160,16 @@ enum Advertisement {
             scanner.publish()
         }, context)
         guard accept(error, lookup: true), let ref else { return }
+        track(ref, record: record)
+    }
+
+    // Failed lookups must free their slot so a new announcement can be resolved.
+    private func track(_ ref: DNSServiceRef, record: Record) {
+        guard accept(DNSServiceSetDispatchQueue(ref, .main), lookup: true) else {
+            DNSServiceRefDeallocate(ref)
+            return
+        }
         services[ref] = record
-        _ = accept(DNSServiceSetDispatchQueue(ref, .main))
     }
 
     private func accept(_ error: DNSServiceErrorType, lookup: Bool = false) -> Bool {

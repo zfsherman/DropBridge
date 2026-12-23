@@ -93,6 +93,7 @@ private final class WirelessFixture: Sendable {
       if [ "$mode" = badready ]; then printf 'NO\n' >&3; exit 1; fi
       mkfifo "wait-$$"
       exec 4<> "wait-$$"
+      if [ "$mode" = resistterm ]; then trap '' TERM; fi
       if [ "$mode" = stalledstart ]; then trap '' TERM; event starting; else printf 'OK\n' >&3; fi
       exec 3>&-
       read -r unused <&4
@@ -224,6 +225,16 @@ struct WirelessTests {
         await #expect(throws: CancellationError.self) { try await request.value }
         #expect(cancelled.duration(to: .now) < .seconds(3))
         #expect(fixture.trace == ["start", "starting", "stop"])
+    }
+
+    @Test func unresponsiveServerIsReapedBeforeShutdownCompletes() async throws {
+        let fixture = try WirelessFixture("resistterm")
+        let link = WirelessLink(environment: fixture.environment)
+        _ = try await link.connect(phone, expectedID: nil)
+        await link.shutdown()
+        // The fixture records "stop" only if waitpid confirms ECHILD.
+        #expect(fixture.trace.last == "stop")
+        #expect(!fixture.trace.contains("orphan"))
     }
 
     @Test func serverExitDisablesClientsIncludingCleanup() async throws {
