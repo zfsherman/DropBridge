@@ -5,7 +5,7 @@
 | 状态 | 2026-12-23 已批准并本地交付。Mac → Pixel 6 无线文本同步通过真机核验，部分验收待补。[实施记录](001-action.md) |
 | 锚定日期 | 2026-12-23 |
 | 本地基线 | `main` · `824fbfa` · DropBridge 1.7.0 |
-| 主要 PR / Commit | 本地 `e36384d`，未推送或发布 |
+| 主要 PR / Commit | [功能实现 `e36384d`](https://github.com/zfsherman/DropBridge/commit/e36384d428024311a606a5a17996d6576f467a71) · [验收记录 `a51baf7`](https://github.com/zfsherman/DropBridge/commit/a51baf784ddb6fd22baccc89b16a7890eb745e95) |
 | 关联资料 | [原有使用说明](../../README.md) · [变更记录](../../CHANGELOG.md) |
 
 ## 使用场景
