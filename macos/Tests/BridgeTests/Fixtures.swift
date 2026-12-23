@@ -31,7 +31,7 @@ actor TestLink: PhoneLink {
     static let endpoint = Endpoint(host: "192.168.1.7", port: 35000)
     var writes: [String] = []
     var events: AsyncStream<PhoneEvent>.Continuation?
-    var waiters: [CheckedContinuation<Void, Never>] = []
+    var waiters: [CheckedContinuation<Reply, Never>] = []
     var lifecycle: [String] = []
     private var delay = false
     private var gate: CheckedContinuation<Void, Never>?
@@ -58,12 +58,23 @@ actor TestLink: PhoneLink {
         return Session(id: UUID(), deviceID: target, label: "Pixel 6", locked: false, events: stream)
     }
     func signal(_ event: PhoneEvent) { events?.yield(event) }
+    enum Reply {
+        case accepted, timeout, wrongSession, wrongSequence
+    }
     func write(_ frame: TextFrame, in session: Session) async throws -> Ack {
         writes.append(frame.text)
-        await withCheckedContinuation { waiters.append($0) }
-        return Ack(session: frame.session, seq: frame.seq)
+        let result = await withCheckedContinuation { waiters.append($0) }
+        switch result {
+        case .accepted: return Ack(session: frame.session, seq: frame.seq)
+        case .timeout: throw Problem.timeout
+        case .wrongSession: return Ack(session: UUID(), seq: frame.seq)
+        case .wrongSequence: return Ack(session: frame.session, seq: frame.seq + 1)
+        }
     }
-    func reply() { if !waiters.isEmpty { waiters.removeFirst().resume() } }
+    func reply(_ result: Reply = .accepted) {
+        guard !waiters.isEmpty else { return }
+        waiters.removeFirst().resume(returning: result)
+    }
     func close(_ session: Session) { lifecycle.append("close") }
     func shutdown() { lifecycle.append("shutdown"); while !waiters.isEmpty { reply() } }
 }

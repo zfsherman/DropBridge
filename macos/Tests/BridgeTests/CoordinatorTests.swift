@@ -142,6 +142,96 @@ struct CoordinatorTests {
         await m.quit()
     }
 
+    @Test(arguments: [TestLink.Reply.timeout, .wrongSequence, .wrongSession])
+    func uncertainWriteDropsQueueAndNeverReplays(_ reply: TestLink.Reply) async throws {
+        let m = try await connected()
+        source.copy("in flight")
+        m.poll()
+        try await until { await link.writes == ["in flight"] }
+        source.copy("queued")
+        m.poll()
+        await link.reply(reply)
+        try await until { m.state == .interrupted }
+        #expect(m.delivery == .unknown)
+        m.retry()
+        try await until { m.state == .ready }
+        m.poll()
+        #expect(m.delivery == .waiting)
+        source.copy("new copy")
+        m.poll()
+        try await until { await link.writes.count == 2 }
+        #expect(await link.writes == ["in flight", "new copy"])
+        await m.quit()
+    }
+
+    @Test func denialDuringWriteStopsAllSubsequentReads() async throws {
+        let m = try await connected()
+        source.copy("in flight")
+        m.poll()
+        try await until { await link.writes.count == 1 }
+        source.copy("queued")
+        m.poll()
+        source.version += 1
+        source.sample = .denied
+        m.poll()
+        #expect(m.state == .blocked(.permission))
+        #expect(m.retryIn == nil)
+        await link.reply()
+        let reads = source.reads
+        source.copy("private")
+        m.poll()
+        #expect(source.reads == reads)
+        m.retry()
+        try await until { m.state == .ready }
+        m.poll()
+        await m.quit()
+        #expect(await link.writes == ["in flight"])
+    }
+
+    @Test func utf8LimitAndChangedDuringReadDoNotLeakPendingText() async throws {
+        let m = try await connected()
+        let boundary = String(repeating: "🙂", count: 16_384)
+        source.copy("")
+        m.poll()
+        #expect(m.delivery == .skipped(.empty))
+        source.copy(boundary + "x")
+        m.poll()
+        #expect(m.delivery == .skipped(.tooLarge))
+        source.copy(boundary)
+        m.poll()
+        try await until { await link.writes.count == 1 }
+        source.copy("obsolete")
+        m.poll()
+        source.version += 1
+        source.sample = .changedDuringRead
+        m.poll()
+        await link.reply()
+        source.copy("new")
+        m.poll()
+        try await until { await link.writes.count == 2 }
+        #expect(await link.writes == [boundary, "new"])
+        await m.quit()
+    }
+
+    @Test func realReaderStartsOnlyAfterOptInAndSkipsPriorCopy() async throws {
+        let m = Coordinator(link: link, source: source, store: store)
+        m.choose(TestLink.endpoint)
+        try await until { m.state == .confirming }
+        m.confirm(autoSync: false)
+        #expect(store.saved?.autoSync == false)
+        #expect(m.state == .disabled)
+        source.copy("old")
+        m.setAutoSync(true)
+        try await until { m.state == .ready }
+        try await until { source.reads > 0 }
+        source.copy("fresh")
+        try await until { await link.writes.count == 1 }
+        #expect(await link.writes == ["fresh"])
+        await link.reply()
+        try await until { if case .sent = m.delivery { return true }; return false }
+        await m.quit()
+    }
+
     @Test func failureToDeleteRevokesPriorFile() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
