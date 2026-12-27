@@ -155,7 +155,7 @@ import Observation
         pairing = false
         coordinator.setConnectionMode(mode)
         if coordinator.binding == nil { home() }
-        else if mode == .wifi { refreshUSBIfOpen() }
+        else { refreshUSBIfOpen() }
     }
 
     func choose(_ endpoint: Endpoint) {

@@ -368,7 +368,7 @@ struct USBMenuTests {
         let unauthUnboundOverBound = menu(MenuLink(devices: [redmiUnauth, newUnauth]))
         try await until { unauthUnboundOverBound.coordinator.state == .ready && !unauthUnboundOverBound.coordinator.usbDevices.isEmpty }
         #expect(unauthUnboundOverBound.deviceBanner?.action == .addUSB)
-        #expect(unauthUnboundOverBound.usbNotice == "已接入其他 USB 设备，可在首页切换或绑定。")
+        #expect(unauthUnboundOverBound.usbNotice == "已接入其他 USB 设备，可在连接设置中切换或绑定。")
         await unauthUnboundOverBound.coordinator.quit()
     }
 
@@ -509,9 +509,10 @@ struct USBMenuTests {
         #expect(forgetLabel.fittingSize.width >= 44)
         #expect(forgetLabel.fittingSize.height >= 32)
 
-        let settingsView = NSHostingView(rootView: panel.settings.frame(maxWidth: 324).fixedSize(horizontal: false, vertical: true))
-        #expect(settingsView.fittingSize.width <= 324)
-        #expect(settingsView.fittingSize.height > 200)
+        let settingsSize = NSHostingController(rootView: panel.settings)
+            .sizeThatFits(in: CGSize(width: 324, height: 2000))
+        #expect(settingsSize.width <= 324)
+        #expect(settingsSize.height > 200)
         await model.coordinator.quit()
     }
 }

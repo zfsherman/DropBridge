@@ -486,10 +486,12 @@ struct MenuTests {
         #expect(!incompatible.explanation.contains("Pixel 6"))
         #expect(!incompatible.explanation.contains("Android 17"))
         let identity = Recovery(.identity, clipboardDenied: false, channel: .wifi)
-        #expect(identity.explanation.contains("返回后操作"))
+        #expect(identity.explanation.contains("连接设置"))
+        #expect(!identity.explanation.contains("返回后操作"))
         #expect(!identity.explanation.contains("首页设备菜单"))
         let usbIdentity = Recovery(.identity, clipboardDenied: false, channel: .usb)
-        #expect(usbIdentity.explanation.contains("返回后操作"))
+        #expect(usbIdentity.explanation.contains("连接设置"))
+        #expect(!usbIdentity.explanation.contains("返回后操作"))
         #expect(!usbIdentity.explanation.contains("首页设备菜单"))
     }
 }

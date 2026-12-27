@@ -114,7 +114,7 @@ extension MenuModel {
         switch usbDiscovery {
         case .unauthorized: return "要切换到 USB，请解锁手机并允许这台 Mac 调试。"
         case .offline: return "USB 设备离线，请重新插拔数据线。"
-        case .mismatch: return "已接入其他 USB 设备，可在首页切换或绑定。"
+        case .mismatch: return "已接入其他 USB 设备，可在连接设置中切换或绑定。"
         default: return nil
         }
     }
