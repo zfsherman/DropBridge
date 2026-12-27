@@ -24,6 +24,8 @@ private actor SwitchLink: PhoneLink {
     private(set) var usbTargets: [String] = []
     private(set) var expectedIDs: [String?] = []
     private(set) var writes: [String] = []
+    private(set) var writeChannels: [SyncChannel] = []
+    private var channels: [UUID: SyncChannel] = [:]
 
     func attach(_ list: [USBDevice], failure: Problem? = nil) {
         devices = list
@@ -94,7 +96,7 @@ private actor SwitchLink: PhoneLink {
             returnOnWirelessConnect = nil
             devices = [device]
         }
-        return open(wireless.first { $0.value == endpoint }?.key ?? "phone")
+        return open(wireless.first { $0.value == endpoint }?.key ?? "phone", over: .wifi)
     }
 
     func connectUSB(_ device: USBDevice, expectedID: String?) throws -> Session {
@@ -102,14 +104,15 @@ private actor SwitchLink: PhoneLink {
         expectedIDs.append(expectedID)
         usbTargets.append(device.serial)
         if let usbFailure { throw usbFailure }
-        return open(reportedSerial ?? device.serial)
+        return open(reportedSerial ?? device.serial, over: .usb)
     }
 
-    private func open(_ serial: String) -> Session {
+    private func open(_ serial: String, over channel: SyncChannel) -> Session {
         #expect(events.isEmpty, "Close the previous session before establishing another")
         let id = UUID()
         let (stream, output) = AsyncStream<PhoneEvent>.makeStream()
         events[id] = output
+        channels[id] = channel
         return Session(id: id, deviceID: serial, label: labels[serial] ?? "Pixel 6", locked: false,
                        events: stream, supportsWireless: !usbOnly.contains(serial))
     }
@@ -124,6 +127,7 @@ private actor SwitchLink: PhoneLink {
     func write(_ frame: TextFrame, in session: Session) async -> Ack {
         #expect(events[session.id] != nil)
         writes.append(frame.text)
+        if let channel = channels[session.id] { writeChannels.append(channel) }
         if holdNext {
             holdNext = false
             await withCheckedContinuation { heldWrite = $0 }
@@ -428,8 +432,17 @@ struct ChannelSwitchTests {
         return m
     }
 
-    /// Give a wrongly started background scan or connection time to show up.
-    private func settle() async throws { try await Task.sleep(for: .milliseconds(80)) }
+    /// Nothing is left that could still scan, discover or connect later.
+    private func isIdle(_ m: Coordinator) -> Bool {
+        m.operation == nil && m.usbObserver == nil && m.usbRefresh == nil
+    }
+
+    /// Scans run one after another, so two more starting means at least one
+    /// complete result was handled after this call.
+    private func untilNextScanIsHandled() async throws {
+        let scans = await link.scans
+        try await until { await link.scans >= scans + 2 }
+    }
 
     @Test func switchingClosesOldSessionHonorsTargetAndNeverReplays() async throws {
         await link.attach([phone, redmi])
@@ -480,11 +493,10 @@ struct ChannelSwitchTests {
         #expect(m.state == .disabled && m.channel == nil)
         source.copy("private")
         m.poll()
-        try await settle()
-        #expect(m.state == .disabled && source.reads == 0)
+        #expect(isIdle(m) && source.reads == 0)
+        try await until { await link.openSessions == 0 }
         #expect(await link.attempts == [.wifi])
         #expect(await link.scans == 0)
-        #expect(await link.openSessions == 0)
 
         m.sleep()
         m.switchDevice(to: "phone")
@@ -514,7 +526,7 @@ struct ChannelSwitchTests {
         try await until { m.state == .ready && m.channel == .wifi }
         await link.attach([redmi])
         try await until { m.usbDevices == [redmi] }
-        try await settle()
+        try await untilNextScanIsHandled()
         #expect(m.activeDeviceID == "phone" && m.state == .ready && m.channel == .wifi)
         #expect(await link.usbTargets.isEmpty)
         await m.quit()
@@ -534,13 +546,20 @@ struct ChannelSwitchTests {
         m.beginAddingDevice(via: channel)
         #expect(m.addingDevice && m.binding == original)
         #expect(m.state == (channel == nil ? .unbound : .searching) && m.channel == channel)
-        if channel == .usb { try await until { m.usbDevices == [phone, redmi] } }
-        if channel == .wifi { try await until { m.candidates.count == 2 } }
+        switch channel {
+        case .usb:
+            try await until { m.usbDevices == [phone, redmi] }
+            try await untilNextScanIsHandled()
+        case .wifi:
+            try await until { m.candidates.count == 2 }
+            await m.operation?.value
+        case nil: #expect(isIdle(m))
+        }
         source.copy("copied while adding")
         m.poll()
-        try await settle()
+        #expect(m.state == (channel == nil ? .unbound : .searching))
+        try await until { await link.openSessions == 0 }
         #expect(await link.attempts.count == attempts)
-        #expect(await link.openSessions == 0)
         #expect(source.reads == 0)
 
         if channel == .usb { m.chooseUSB(redmi) }
@@ -608,8 +627,10 @@ struct ChannelSwitchTests {
         m.beginBindingUSB(redmi)
         try await until { m.state == .confirming }
         await link.lock(true)
+        try await until { m.locked }
+        #expect(m.state == .confirming)
         await link.lock(false)
-        try await settle()
+        try await until { !m.locked }
         #expect(m.state == .confirming)
         m.setAutoSync(true)
         m.setConnectionMode(.wifi)
@@ -628,14 +649,52 @@ struct ChannelSwitchTests {
         await m.quit()
     }
 
+    @Test(arguments: [(ConnectionMode.wifi, SyncChannel.usb, SyncChannel.wifi), (.usb, .wifi, .usb)])
+    func readdingAKnownDeviceNeverSyncsOverAnExcludedChannel(
+        mode: ConnectionMode, verifying: SyncChannel, permitted: SyncChannel
+    ) async throws {
+        await link.attach([phone])
+        let m = await launched([pixelBinding(false, mode)])
+        m.beginAddingDevice(via: verifying)
+        if verifying == .usb {
+            try await until { m.usbDevices == [phone] }
+            m.chooseUSB(phone)
+        } else {
+            try await until { !m.candidates.isEmpty }
+            m.choose(TestLink.endpoint)
+        }
+        try await until { m.state == .confirming }
+        #expect(m.channel == verifying && m.proposed?.mode == mode)
+
+        source.copy("before consent")
+        m.confirm(autoSync: true)
+        #expect(m.state == .searching && m.channel == permitted && !m.addingDevice)
+        source.copy("while reconnecting")
+        m.poll()
+        #expect(source.reads == 0)
+        // SwitchLink also fails if a session opens before the previous one closes.
+        try await until { m.state == .ready }
+        #expect(m.channel == permitted)
+        #expect(await link.openSessions == 1)
+        #expect(await link.attempts == [verifying, permitted])
+        m.poll()
+        #expect(m.delivery == .waiting)
+        source.copy("fresh")
+        m.poll()
+        try await until { if case .sent = m.delivery { return true }; return false }
+        #expect(await link.writes == ["fresh"])
+        #expect(await link.writeChannels == [permitted])
+        #expect(store.savedSet == BindingSet(activeDeviceID: "phone", devices: [pixelBinding(true, mode)]))
+        await m.quit()
+    }
+
     @Test func failedAddStopsWithoutFallingBackAndRetriesOnlyTheNewDevice() async throws {
         await link.attach([redmi], failure: .network)
         let m = await launched([pixelBinding(true)])
         try await until { m.state == .ready && m.usbDevices == [redmi] }
         m.beginBindingUSB(redmi)
         try await until { m.state == .blocked(.network) }
-        try await settle()
-        #expect(m.state == .blocked(.network) && m.addingDevice && m.retryIn == nil)
+        #expect(isIdle(m) && m.addingDevice && m.retryIn == nil)
         #expect(await link.attempts == [.wifi, .usb])
 
         await link.attach([redmi])
@@ -658,8 +717,7 @@ struct ChannelSwitchTests {
         m.beginAddingDevice()
         #expect(m.state == .asleep)
         m.wake()
-        #expect(m.state == .unbound && m.addingDevice)
-        try await settle()
+        #expect(m.state == .unbound && m.addingDevice && isIdle(m))
         #expect(await link.attempts == [.wifi])
         m.beginAddingDevice()
         m.sleep()
@@ -707,9 +765,10 @@ struct ChannelSwitchTests {
         let m = await launched([pixelBinding(false), redmiBinding(false)])
         #expect(m.state == .disabled)
         m.refreshUSBDevices()
-        try await until { m.usbDevices == [phone, redmi] }
-        try await settle()
+        await m.usbRefresh?.value
+        #expect(m.usbDevices == [phone, redmi])
         #expect(m.state == .disabled && m.channel == nil)
+        #expect(m.operation == nil && m.usbObserver == nil)
         #expect(await link.scans == 1)
         #expect(await link.attempts.isEmpty)
 
@@ -718,11 +777,12 @@ struct ChannelSwitchTests {
         try await until { m.state == .ready && m.channel == .wifi }
         #expect(m.usbDevices.isEmpty)
         m.refreshUSBDevices()
-        try await until { m.usbDevices == [phone, redmi] }
+        await m.usbRefresh?.value
+        #expect(m.usbDevices == [phone, redmi])
         await link.failScans(.missingADB)
         m.refreshUSBDevices()
-        try await until { await link.scans == 3 }
-        try await settle()
+        await m.usbRefresh?.value
+        #expect(m.usbObserver == nil)
         #expect(m.state == .ready && m.channel == .wifi && m.usbProblem == nil)
         #expect(m.usbDevices == [phone, redmi])
         #expect(await link.scans == 3)
@@ -733,13 +793,14 @@ struct ChannelSwitchTests {
         await link.holdUSBScans()
         m.refreshUSBDevices()
         try await until { await link.hasHeldScan }
+        let late = try #require(m.usbRefresh)
         m.setAutoSync(false)
         await link.releaseUSBScans()
-        try await settle()
+        await late.value
         #expect(m.usbDevices.isEmpty && m.state == .disabled)
         m.sleep()
         m.refreshUSBDevices()
-        try await settle()
+        #expect(isIdle(m))
         #expect(await link.scans == 4)
         await m.quit()
     }
@@ -779,8 +840,7 @@ struct ChannelSwitchTests {
         #expect(m.state == .disabled && m.binding == redmiBinding(false))
         source.copy("private")
         m.poll()
-        try await settle()
-        #expect(source.reads == 0)
+        #expect(isIdle(m) && source.reads == 0)
         #expect(await link.attempts == [.wifi])
         #expect(m.nextDeviceAfterForgetting("redmi") == nil)
         m.forget()

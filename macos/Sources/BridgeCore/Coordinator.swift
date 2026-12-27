@@ -41,9 +41,17 @@ import Observation
     /// can never apply to an unconfirmed phone.
     private var target: Binding? { addingDevice ? nil : binding }
     private var targetMode: ConnectionMode { target?.effectiveMode ?? .automatic }
+    private var channelAllowed: Bool {
+        switch targetMode {
+        case .automatic: true
+        case .usb: channel == .usb
+        case .wifi: channel == .wifi
+        }
+    }
     private var usbRetry: USBRetry = .ready
     private var session: Session?
-    private var locked = false
+    // Readable by tests, which wait for work to finish instead of for time to pass.
+    private(set) var locked = false
     private var changeCount = 0
     private var generation = UUID()
     private var seq: UInt64 = 0
@@ -53,14 +61,14 @@ import Observation
     private var sleeping = false
     private var terminating = false
 
-    @ObservationIgnored private var operation: Task<Void, Never>?
+    @ObservationIgnored private(set) var operation: Task<Void, Never>?
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var reader: Task<Void, Never>?
     @ObservationIgnored private var sender: Task<Void, Never>?
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var closing: Task<Void, Never>?
-    @ObservationIgnored private var usbObserver: Task<Void, Never>?
-    @ObservationIgnored private var usbRefresh: Task<Void, Never>?
+    @ObservationIgnored private(set) var usbObserver: Task<Void, Never>?
+    @ObservationIgnored private(set) var usbRefresh: Task<Void, Never>?
 
     public init(link: any PhoneLink, source: any TextSource, store: any BindingStore,
                 automaticTimers: Bool = true, usbScanInterval: Duration = .seconds(2)) {
@@ -426,8 +434,7 @@ import Observation
               value.supportsWireless || mode == .usb else { return }
         value.mode = mode
         guard save(value), value.autoSync, !sleeping, !clipboardDenied else { return }
-        if session != nil && (mode == .automatic || (mode == .usb && channel == .usb)
-                             || (mode == .wifi && channel == .wifi)) {
+        if session != nil && channelAllowed {
             stopObservingUSB()
             usbRetry = .ready
             observeUSB()
@@ -532,6 +539,9 @@ import Observation
     private func beginReading() {
         guard !terminating, !sleeping, let target, target.autoSync,
               session?.deviceID == target.deviceID else { return }
+        // A known phone can be verified over a channel its saved mode excludes.
+        // Reconnect over the permitted one, and never read for this session.
+        guard channelAllowed else { retry(); return }
         failures = 0
         observeUSB()
         if locked { state = .locked; return }
