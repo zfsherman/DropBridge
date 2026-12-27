@@ -9,6 +9,12 @@ private actor SwitchLink: PhoneLink {
     private var returnOnWirelessConnect: USBDevice?
     private var wirelessOutOfRange = false
     private var reportedSerial: String?
+    private var wireless = ["phone": TestLink.endpoint]
+    private var labels: [String: String] = [:]
+    private var usbOnly: Set<String> = []
+    private var scanFailure: Problem?
+    private var holdScans = false
+    private var heldScans: [CheckedContinuation<Void, Never>] = []
     private var events: [UUID: AsyncStream<PhoneEvent>.Continuation] = [:]
     private var heldWrite: CheckedContinuation<Void, Never>?
     private var holdNext = false
@@ -41,20 +47,40 @@ private actor SwitchLink: PhoneLink {
     func discoveryProblem() async -> Problem? { discoveryDenied ? .permission : nil }
     func changeIdentity(to serial: String) { reportedSerial = serial }
 
+    func advertise(_ phones: [String: Endpoint]) { wireless = phones }
+    func describe(_ serial: String, label: String, usbOnly only: Bool = false) {
+        labels[serial] = label
+        if only { usbOnly.insert(serial) }
+    }
+    func failScans(_ problem: Problem?) { scanFailure = problem }
+    func holdUSBScans() { holdScans = true }
+    var hasHeldScan: Bool { !heldScans.isEmpty }
+    func releaseUSBScans() {
+        holdScans = false
+        heldScans.forEach { $0.resume() }
+        heldScans = []
+    }
+    var openSessions: Int { events.count }
+
     func lock(_ locked: Bool) {
         for output in events.values { output.yield(.locked(locked)) }
     }
 
-    func usbDevices() -> [USBDevice] {
+    func usbDevices() async throws -> [USBDevice] {
         scans += 1
+        if holdScans { await withCheckedContinuation { heldScans.append($0) } }
+        if let scanFailure { throw scanFailure }
         return devices
     }
 
     func discover() -> AsyncStream<[Candidate]> {
         discoveries += 1
         if discoveryDenied || wirelessOutOfRange { return AsyncStream { $0.finish() } }
+        let list = wireless.sorted { $0.key < $1.key }.map {
+            Candidate(endpoint: $0.value, label: labels[$0.key] ?? "Pixel 6", hint: $0.key)
+        }
         return AsyncStream {
-            $0.yield([Candidate(endpoint: TestLink.endpoint, label: "Pixel 6", hint: "phone")])
+            $0.yield(list)
             $0.finish()
         }
     }
@@ -68,7 +94,7 @@ private actor SwitchLink: PhoneLink {
             returnOnWirelessConnect = nil
             devices = [device]
         }
-        return open("phone")
+        return open(wireless.first { $0.value == endpoint }?.key ?? "phone")
     }
 
     func connectUSB(_ device: USBDevice, expectedID: String?) throws -> Session {
@@ -84,7 +110,8 @@ private actor SwitchLink: PhoneLink {
         let id = UUID()
         let (stream, output) = AsyncStream<PhoneEvent>.makeStream()
         events[id] = output
-        return Session(id: id, deviceID: serial, label: "Pixel 6", locked: false, events: stream)
+        return Session(id: id, deviceID: serial, label: labels[serial] ?? "Pixel 6", locked: false,
+                       events: stream, supportsWireless: !usbOnly.contains(serial))
     }
 
     func holdNextWrite() { holdNext = true }
@@ -378,5 +405,404 @@ struct ChannelSwitchTests {
         #expect(await link.discoveries == discoveries)
         #expect(await link.attempts == [.wifi, .usb, .usb])
         await next.quit()
+    }
+
+    // MARK: - Multiple devices
+
+    private let redmi = USBDevice(serial: "redmi", label: "Redmi 8A", state: .authorized)
+    private static let redmiEndpoint = Endpoint(host: "192.168.1.8", port: 36000)
+
+    private func pixelBinding(_ autoSync: Bool, _ mode: ConnectionMode = .automatic) -> Binding {
+        Binding(deviceID: "phone", label: "Pixel 6", autoSync: autoSync, mode: mode)
+    }
+
+    private func redmiBinding(_ autoSync: Bool, _ mode: ConnectionMode = .usb) -> Binding {
+        Binding(deviceID: "redmi", label: "Redmi 8A", autoSync: autoSync, mode: mode)
+    }
+
+    private func launched(_ devices: [Binding], active: String = "phone") async -> Coordinator {
+        await link.describe("redmi", label: "Redmi 8A")
+        store.savedSet = BindingSet(activeDeviceID: active, devices: devices)
+        let m = model()
+        m.launch()
+        return m
+    }
+
+    /// Give a wrongly started background scan or connection time to show up.
+    private func settle() async throws { try await Task.sleep(for: .milliseconds(80)) }
+
+    @Test func switchingClosesOldSessionHonorsTargetAndNeverReplays() async throws {
+        await link.attach([phone, redmi])
+        let m = await launched([pixelBinding(true, .wifi), redmiBinding(true, .usb)])
+        try await until { m.state == .ready && m.channel == .wifi }
+        await link.holdNextWrite()
+        source.copy("for pixel")
+        m.poll()
+        try await until { await link.writes == ["for pixel"] }
+        source.copy("queued for pixel")
+        m.poll()
+
+        m.switchDevice(to: "redmi")
+        #expect(m.binding?.deviceID == "redmi" && m.connectionMode == .usb)
+        #expect(m.state == .searching && m.delivery == .waiting)
+        #expect(store.savedSet.activeDeviceID == "redmi")
+        source.copy("copied while switching")
+        m.poll()
+        try await until { m.state == .ready && m.channel == .usb }
+        #expect(await link.openSessions == 1)
+        m.poll()
+        #expect(m.delivery == .waiting)
+        source.copy("for redmi")
+        m.poll()
+        try await until { await link.writes.count == 2 }
+        #expect(await link.writes == ["for pixel", "for redmi"])
+        #expect(await link.usbTargets == ["redmi"])
+
+        m.switchDevice(to: "phone")
+        try await until { m.state == .ready && m.channel == .wifi }
+        m.poll()
+        #expect(m.connectionMode == .wifi && m.delivery == .waiting)
+        #expect(await link.expectedIDs == ["phone", "redmi", "phone"])
+        #expect(await link.writes.count == 2)
+        #expect(store.savedSet.devices == [pixelBinding(true, .wifi), redmiBinding(true, .usb)])
+        await m.quit()
+    }
+
+    @Test func switchingToPausedDeviceStaysPausedAndInvalidTargetsAreIgnored() async throws {
+        await link.attach([redmi])
+        let m = await launched([pixelBinding(true, .wifi), redmiBinding(false)])
+        try await until { m.state == .ready }
+        m.switchDevice(to: "missing")
+        m.switchDevice(to: "phone")
+        #expect(m.state == .ready && m.activeDeviceID == "phone")
+
+        m.switchDevice(to: "redmi")
+        #expect(m.state == .disabled && m.channel == nil)
+        source.copy("private")
+        m.poll()
+        try await settle()
+        #expect(m.state == .disabled && source.reads == 0)
+        #expect(await link.attempts == [.wifi])
+        #expect(await link.scans == 0)
+        #expect(await link.openSessions == 0)
+
+        m.sleep()
+        m.switchDevice(to: "phone")
+        #expect(m.state == .asleep && store.savedSet.activeDeviceID == "phone")
+        m.wake()
+        try await until { m.state == .ready }
+        #expect(store.savedSet.devices == [pixelBinding(true, .wifi), redmiBinding(false)])
+        await m.quit()
+    }
+
+    @Test func switchFailingToPersistFailsClosed() async throws {
+        let m = await launched([pixelBinding(true, .wifi), redmiBinding(true)])
+        try await until { m.state == .ready }
+        store.failSave = true
+        m.switchDevice(to: "redmi")
+        #expect(m.state == .blocked(.storage))
+        #expect(m.bindings.isEmpty && m.activeDeviceID == nil && store.savedSet == BindingSet())
+        source.copy("private")
+        m.poll()
+        #expect(source.reads == 0)
+        await m.quit()
+        #expect(await link.openSessions == 0)
+    }
+
+    @Test func pluggingInAnotherBoundPhoneNeverSwitches() async throws {
+        let m = await launched([pixelBinding(true), redmiBinding(true)])
+        try await until { m.state == .ready && m.channel == .wifi }
+        await link.attach([redmi])
+        try await until { m.usbDevices == [redmi] }
+        try await settle()
+        #expect(m.activeDeviceID == "phone" && m.state == .ready && m.channel == .wifi)
+        #expect(await link.usbTargets.isEmpty)
+        await m.quit()
+    }
+
+    @Test(arguments: [true, false], [SyncChannel.usb, .wifi, nil])
+    func cancellingAddRestoresTheActiveDevice(autoSync: Bool, channel: SyncChannel?) async throws {
+        // The original phone is reachable both ways and must still be left alone.
+        await link.attach([phone, redmi])
+        await link.advertise(["phone": TestLink.endpoint, "redmi": Self.redmiEndpoint])
+        // Block the channel being used, to prove the old mode doesn't restrict it.
+        let original = pixelBinding(autoSync, channel == .usb ? .wifi : .usb)
+        let m = await launched([original])
+        try await until { m.state == (autoSync ? .ready : .disabled) }
+        let attempts = await link.attempts.count
+
+        m.beginAddingDevice(via: channel)
+        #expect(m.addingDevice && m.binding == original)
+        #expect(m.state == (channel == nil ? .unbound : .searching) && m.channel == channel)
+        if channel == .usb { try await until { m.usbDevices == [phone, redmi] } }
+        if channel == .wifi { try await until { m.candidates.count == 2 } }
+        source.copy("copied while adding")
+        m.poll()
+        try await settle()
+        #expect(await link.attempts.count == attempts)
+        #expect(await link.openSessions == 0)
+        #expect(source.reads == 0)
+
+        if channel == .usb { m.chooseUSB(redmi) }
+        if channel == .wifi { m.choose(Self.redmiEndpoint) }
+        if channel != nil {
+            try await until { m.state == .confirming }
+            #expect(m.proposed?.deviceID == "redmi")
+        }
+        #expect(store.savedSet == BindingSet(activeDeviceID: "phone", devices: [original]))
+
+        if autoSync { m.cancel() } else { m.cancelAddingDevice() }
+        #expect(!m.addingDevice && m.proposed == nil)
+        try await until { m.state == (autoSync ? .ready : .disabled) }
+        try await until { await link.openSessions == (autoSync ? 1 : 0) }
+        m.poll()
+        #expect(m.delivery == .waiting)
+        #expect(await link.writes.isEmpty)
+        #expect(store.savedSet == BindingSet(activeDeviceID: "phone", devices: [original]))
+        await m.quit()
+    }
+
+    @Test func bannerBindingConfirmsAndActivatesTheNewDevice() async throws {
+        await link.describe("redmi", label: "Redmi 8A", usbOnly: true)
+        await link.attach([redmi])
+        let m = await launched([pixelBinding(true)])
+        try await until { m.state == .ready && m.usbDevices == [redmi] }
+        m.beginBindingUSB(USBDevice(serial: "redmi", label: "Redmi 8A", state: .unauthorized))
+        m.beginBindingUSB(USBDevice(serial: "absent", label: "Other", state: .authorized))
+        #expect(!m.addingDevice && m.state == .ready)
+
+        m.beginBindingUSB(redmi)
+        #expect(m.addingDevice && m.state == .connecting && m.channel == .usb)
+        try await until { m.state == .confirming }
+        #expect(m.proposed == Binding(deviceID: "redmi", label: "Redmi 8A", autoSync: false,
+                                      mode: .usb, supportsWireless: false))
+        source.copy("before consent")
+        m.poll()
+        #expect(source.reads == 0)
+        m.confirm(autoSync: true)
+        #expect(m.state == .ready && !m.addingDevice && m.proposed == nil)
+        let expected = Binding(deviceID: "redmi", label: "Redmi 8A", autoSync: true, supportsWireless: false)
+        #expect(m.binding == expected && m.bindings == [pixelBinding(true), expected])
+        #expect(store.savedSet == BindingSet(activeDeviceID: "redmi", devices: m.bindings))
+        m.poll()
+        #expect(m.delivery == .waiting)
+
+        // Android 10 stays on USB whatever is requested.
+        m.setConnectionMode(.automatic)
+        m.setConnectionMode(.wifi)
+        #expect(m.connectionMode == .usb && m.state == .ready && m.channel == .usb)
+        #expect(store.savedSet.active == expected)
+
+        // Already bound devices are switched to, never bound twice.
+        m.refreshUSBDevices()
+        try await until { m.usbDevices == [redmi] }
+        m.beginBindingUSB(redmi)
+        #expect(!m.addingDevice && m.state == .ready)
+        await m.quit()
+    }
+
+    @Test func unconfirmedPhoneCannotUseTheSuspendedDevicesConsent() async throws {
+        await link.attach([redmi])
+        let m = await launched([pixelBinding(true)])
+        try await until { m.state == .ready && m.usbDevices == [redmi] }
+        m.beginBindingUSB(redmi)
+        try await until { m.state == .confirming }
+        await link.lock(true)
+        await link.lock(false)
+        try await settle()
+        #expect(m.state == .confirming)
+        m.setAutoSync(true)
+        m.setConnectionMode(.wifi)
+        #expect(m.state == .confirming && m.connectionMode == .automatic)
+        source.copy("private")
+        m.poll()
+        #expect(source.reads == 0)
+
+        // Pausing still counts for the suspended device, without ending the flow.
+        m.setAutoSync(false)
+        #expect(m.state == .confirming && m.addingDevice)
+        #expect(store.savedSet.devices == [pixelBinding(false)])
+        m.cancel()
+        #expect(m.state == .disabled)
+        #expect(await link.writes.isEmpty)
+        await m.quit()
+    }
+
+    @Test func failedAddStopsWithoutFallingBackAndRetriesOnlyTheNewDevice() async throws {
+        await link.attach([redmi], failure: .network)
+        let m = await launched([pixelBinding(true)])
+        try await until { m.state == .ready && m.usbDevices == [redmi] }
+        m.beginBindingUSB(redmi)
+        try await until { m.state == .blocked(.network) }
+        try await settle()
+        #expect(m.state == .blocked(.network) && m.addingDevice && m.retryIn == nil)
+        #expect(await link.attempts == [.wifi, .usb])
+
+        await link.attach([redmi])
+        m.retry()
+        #expect(m.addingDevice && m.state == .searching && m.channel == .usb)
+        try await until { m.usbDevices == [redmi] }
+        #expect(await link.attempts == [.wifi, .usb])
+        m.cancel()
+        try await until { m.state == .ready && m.channel == .wifi }
+        #expect(m.activeDeviceID == "phone" && store.savedSet.devices == [pixelBinding(true)])
+        await m.quit()
+    }
+
+    @Test func sleepingWhileAddingWakesToTheChooserUntilCancelled() async throws {
+        let m = await launched([pixelBinding(true)])
+        try await until { m.state == .ready }
+        m.beginAddingDevice(via: .usb)
+        m.sleep()
+        #expect(m.state == .asleep)
+        m.beginAddingDevice()
+        #expect(m.state == .asleep)
+        m.wake()
+        #expect(m.state == .unbound && m.addingDevice)
+        try await settle()
+        #expect(await link.attempts == [.wifi])
+        m.beginAddingDevice()
+        m.sleep()
+        m.cancelAddingDevice()
+        #expect(m.state == .asleep && !m.addingDevice)
+        m.wake()
+        try await until { m.state == .ready }
+        #expect(m.activeDeviceID == "phone")
+        await m.quit()
+    }
+
+    @Test func aFormerDevicesUSBFailureDoesNotBlockTheNextDevice() async throws {
+        await link.attach([phone, redmi], failure: .incompatible)
+        await link.advertise(["phone": TestLink.endpoint, "redmi": Self.redmiEndpoint])
+        let m = await launched([pixelBinding(true)])
+        try await until { m.state == .ready && m.usbProblem == .incompatible }
+        await link.attach([phone, redmi])
+        m.beginAddingDevice(via: .wifi)
+        try await until { m.candidates.count == 2 }
+        m.choose(Self.redmiEndpoint)
+        try await until { m.state == .confirming }
+        m.confirm(autoSync: true)
+        try await until { m.state == .ready && m.channel == .usb }
+        #expect(m.usbProblem == nil && m.activeDeviceID == "redmi")
+        #expect(await link.usbTargets == ["phone", "redmi"])
+        await m.quit()
+    }
+
+    @Test func reconnectBackoffDoesNotCarryOverToAnotherDevice() async throws {
+        await link.attach([phone, redmi], failure: .network)
+        let m = await launched([pixelBinding(true, .usb), redmiBinding(true)])
+        try await until { m.retryIn == 2 }
+        m.retry()
+        try await until { m.retryIn == 5 }
+        m.switchDevice(to: "redmi")
+        #expect(m.retryIn == nil)
+        try await until { m.state == .interrupted }
+        #expect(m.retryIn == 2)
+        #expect(await link.usbTargets == ["phone", "phone", "redmi"])
+        await m.quit()
+    }
+
+    @Test func passiveRefreshListsDevicesWithoutConnectingOrPolling() async throws {
+        await link.attach([phone, redmi])
+        let m = await launched([pixelBinding(false), redmiBinding(false)])
+        #expect(m.state == .disabled)
+        m.refreshUSBDevices()
+        try await until { m.usbDevices == [phone, redmi] }
+        try await settle()
+        #expect(m.state == .disabled && m.channel == nil)
+        #expect(await link.scans == 1)
+        #expect(await link.attempts.isEmpty)
+
+        m.setConnectionMode(.wifi)
+        m.setAutoSync(true)
+        try await until { m.state == .ready && m.channel == .wifi }
+        #expect(m.usbDevices.isEmpty)
+        m.refreshUSBDevices()
+        try await until { m.usbDevices == [phone, redmi] }
+        await link.failScans(.missingADB)
+        m.refreshUSBDevices()
+        try await until { await link.scans == 3 }
+        try await settle()
+        #expect(m.state == .ready && m.channel == .wifi && m.usbProblem == nil)
+        #expect(m.usbDevices == [phone, redmi])
+        #expect(await link.scans == 3)
+        #expect(await link.attempts == [.wifi])
+
+        // A late result from before a pause must not reappear.
+        await link.failScans(nil)
+        await link.holdUSBScans()
+        m.refreshUSBDevices()
+        try await until { await link.hasHeldScan }
+        m.setAutoSync(false)
+        await link.releaseUSBScans()
+        try await settle()
+        #expect(m.usbDevices.isEmpty && m.state == .disabled)
+        m.sleep()
+        m.refreshUSBDevices()
+        try await settle()
+        #expect(await link.scans == 4)
+        await m.quit()
+    }
+
+    @Test func forgettingAnotherDeviceKeepsTheActiveSession() async throws {
+        let m = await launched([redmiBinding(true), pixelBinding(true, .wifi)])
+        try await until { m.state == .ready }
+        #expect(m.nextDeviceAfterForgetting("redmi") == nil)
+        await link.holdNextWrite()
+        source.copy("in flight")
+        m.poll()
+        try await until { await link.writes == ["in flight"] }
+        m.forget(deviceID: "redmi")
+        m.forget(deviceID: "missing")
+        #expect(m.state == .ready && m.delivery == .sending)
+        #expect(store.savedSet == BindingSet(activeDeviceID: "phone", devices: [pixelBinding(true, .wifi)]))
+        await link.acknowledge()
+        try await until { if case .sent = m.delivery { return true }; return false }
+        source.copy("next")
+        m.poll()
+        try await until { await link.writes == ["in flight", "next"] }
+        #expect(await link.attempts == [.wifi])
+        await m.quit()
+    }
+
+    @Test func forgettingTheActiveDeviceFallsBackWithoutEnablingSync() async throws {
+        let spare = Binding(deviceID: "spare", label: "Spare", autoSync: false)
+        let m = await launched([redmiBinding(false), pixelBinding(true, .wifi), spare])
+        try await until { m.state == .ready }
+        #expect(m.nextDeviceAfterForgetting("phone") == spare)
+        m.forget()
+        #expect(m.state == .disabled && m.binding == spare)
+        #expect(store.savedSet == BindingSet(activeDeviceID: "spare", devices: [redmiBinding(false), spare]))
+        // Nothing follows the last device, so the previous one takes over.
+        #expect(m.nextDeviceAfterForgetting("spare") == redmiBinding(false))
+        m.forget(deviceID: "spare")
+        #expect(m.state == .disabled && m.binding == redmiBinding(false))
+        source.copy("private")
+        m.poll()
+        try await settle()
+        #expect(source.reads == 0)
+        #expect(await link.attempts == [.wifi])
+        #expect(m.nextDeviceAfterForgetting("redmi") == nil)
+        m.forget()
+        #expect(m.state == .unbound && m.bindings.isEmpty && m.activeDeviceID == nil)
+        #expect(store.savedSet == BindingSet())
+        await m.quit()
+        #expect(await link.openSessions == 0)
+    }
+
+    @Test func forgettingResumesAnEnabledFallbackButNotWhileAsleep() async throws {
+        await link.attach([redmi])
+        let m = await launched([pixelBinding(false), redmiBinding(true)])
+        #expect(m.state == .disabled)
+        source.copy("old")
+        m.sleep()
+        m.forget()
+        #expect(m.state == .asleep && m.activeDeviceID == "redmi")
+        m.wake()
+        try await until { m.state == .ready && m.channel == .usb }
+        m.poll()
+        #expect(m.delivery == .waiting)
+        #expect(await link.writes.isEmpty)
+        await m.quit()
     }
 }

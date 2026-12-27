@@ -1,12 +1,16 @@
 import Foundation
 import Observation
 
-/// Owns the binding and every transition that can grant access to the pasteboard.
+/// Owns the bindings and every transition that can grant access to the pasteboard.
 /// Transport callbacks may outlive their connection, so each is scoped to a generation.
 @MainActor @Observable public final class Coordinator: SyncControl {
     public private(set) var state: LinkState = .unbound
-    public private(set) var binding: Binding?
-    public var connectionMode: ConnectionMode { binding?.mode ?? .automatic }
+    public private(set) var bindings: [Binding] = []
+    public private(set) var activeDeviceID: String?
+    public var binding: Binding? { bindings.first { $0.deviceID == activeDeviceID } }
+    /// The active device is suspended while a new one is discovered and confirmed.
+    public private(set) var addingDevice = false
+    public var connectionMode: ConnectionMode { binding?.effectiveMode ?? .automatic }
     public private(set) var channel: SyncChannel?
     public private(set) var usbDevices: [USBDevice] = []
     public private(set) var usbProblem: Problem?
@@ -32,6 +36,11 @@ import Observation
             }
         }
     }
+    /// The device this connection must belong to. Adding a device behaves as if
+    /// nothing were bound, so the suspended device's consent, identity and mode
+    /// can never apply to an unconfirmed phone.
+    private var target: Binding? { addingDevice ? nil : binding }
+    private var targetMode: ConnectionMode { target?.effectiveMode ?? .automatic }
     private var usbRetry: USBRetry = .ready
     private var session: Session?
     private var locked = false
@@ -51,6 +60,7 @@ import Observation
     @ObservationIgnored private var monitor: Task<Void, Never>?
     @ObservationIgnored private var closing: Task<Void, Never>?
     @ObservationIgnored private var usbObserver: Task<Void, Never>?
+    @ObservationIgnored private var usbRefresh: Task<Void, Never>?
 
     public init(link: any PhoneLink, source: any TextSource, store: any BindingStore,
                 automaticTimers: Bool = true, usbScanInterval: Duration = .seconds(2)) {
@@ -62,13 +72,32 @@ import Observation
     }
 
     public func launch() {
-        do { binding = try store.load() }
-        catch { state = .blocked(.storage); return }
+        addingDevice = false
+        do {
+            let set = try store.loadAll()
+            bindings = set.devices
+            activeDeviceID = set.activeDeviceID
+        } catch {
+            reset()
+            bindings = []
+            activeDeviceID = nil
+            state = .blocked(.storage)
+            return
+        }
         retry()
     }
 
     public func retry() {
         guard !sleeping, !terminating else { return }
+        if addingDevice {
+            // Retry the new device only. The suspended one resumes on cancel.
+            switch channel {
+            case .usb: searchUSB()
+            case .wifi: searchWireless()
+            case nil: reset(); state = .unbound
+            }
+            return
+        }
         guard let binding else { reset(); state = .unbound; return }
         guard binding.autoSync else { reset(); state = .disabled; return }
         usbRetry = .ready
@@ -76,8 +105,8 @@ import Observation
     }
 
     public func search() {
-        guard !sleeping, !terminating, binding?.autoSync != false else { return }
-        if binding != nil && connectionMode != .wifi {
+        guard !sleeping, !terminating, target?.autoSync != false else { return }
+        if target != nil && targetMode != .wifi {
             searchUSB()
         } else {
             searchWireless()
@@ -85,7 +114,7 @@ import Observation
     }
 
     public func searchUSB() {
-        guard !sleeping, !terminating, binding?.autoSync != false, connectionMode != .wifi else { return }
+        guard !sleeping, !terminating, target?.autoSync != false, targetMode != .wifi else { return }
         reset()
         channel = .usb
         state = .searching
@@ -99,7 +128,7 @@ import Observation
         observeCandidates()
         observeUSB()
         schedule(seconds: 8) { model in
-            if model.binding != nil || model.candidates.isEmpty { model.fail(.notFound) }
+            if model.target != nil || model.candidates.isEmpty { model.fail(.notFound) }
         }
     }
 
@@ -107,7 +136,7 @@ import Observation
     /// bound phone. A connected USB session already has disconnects and a heartbeat.
     private func observeUSB() {
         let initialScan = channel == .usb && state == .searching
-        guard initialScan || (channel == .wifi && binding?.autoSync == true && connectionMode == .automatic),
+        guard initialScan || (channel == .wifi && target?.autoSync == true && targetMode == .automatic),
               usbObserver == nil, !sleeping, !terminating, !clipboardDenied,
               state != .blocked(.storage), state != .blocked(.missingAgent) else { return }
         let stamp = generation
@@ -134,11 +163,11 @@ import Observation
 
     private func updateUSB(_ list: [USBDevice], issue: Problem?) {
         if usbDevices != list { usbDevices = list }
-        guard let binding, binding.autoSync else {
+        guard let target, target.autoSync else {
             if usbProblem != issue { usbProblem = issue }
             return
         }
-        let matches = list.filter { $0.serial == binding.deviceID }
+        let matches = list.filter { $0.serial == target.deviceID }
         if issue == nil && !matches.contains(where: { $0.state == .authorized }) { usbRetry = .ready }
         let problem: Problem?
         if case .onReattachment(let failure) = usbRetry { problem = failure }
@@ -147,16 +176,30 @@ import Observation
         if matches.count == 1, let device = matches.first, device.state == .authorized,
            sender == nil, pending == nil, usbRetry.canConnect {
             chooseUSB(device)
-        } else if channel == .usb && connectionMode == .automatic {
+        } else if channel == .usb && targetMode == .automatic {
             searchWireless()
         }
     }
 
+    /// One passive scan for an open panel. It only reports what is plugged in, so
+    /// it stays allowed while paused or on Wi-Fi only, where nothing polls USB.
+    public func refreshUSBDevices() {
+        guard !sleeping, !terminating, !addingDevice, binding != nil, usbObserver == nil,
+              state != .blocked(.storage), state != .blocked(.missingAgent) else { return }
+        usbRefresh?.cancel()
+        let stamp = generation
+        usbRefresh = Task { [weak self, link] in
+            guard let devices = try? await link.usbDevices(), !Task.isCancelled,
+                  let self, self.generation == stamp, self.usbObserver == nil else { return }
+            if self.usbDevices != devices { self.usbDevices = devices }
+        }
+    }
+
     public func chooseUSB(_ device: USBDevice) {
-        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .wifi,
+        guard !terminating, !sleeping, target?.autoSync != false, targetMode != .wifi,
               !device.serial.isEmpty, device.state == .authorized,
               usbDevices.filter({ $0.serial == device.serial }) == [device],
-              binding == nil || binding?.deviceID == device.serial else { return }
+              target == nil || target?.deviceID == device.serial else { return }
         connect(channel: .usb, expected: device.serial) { link in
             try await link.connectUSB(device, expectedID: device.serial)
         }
@@ -174,8 +217,8 @@ import Observation
             for await list in stream {
                 guard let self, self.generation == stamp else { return }
                 if self.state == .searching { self.candidates = list }
-                guard let target = self.binding?.deviceID else { continue }
-                let matches = list.filter { $0.hint == target }
+                guard let id = self.target?.deviceID else { continue }
+                let matches = list.filter { $0.hint == id }
                 guard let item = matches.first else { continue }
                 // Multiple interfaces advertising one serial must not alternate
                 // between failed addresses in a tight reconnect loop.
@@ -193,8 +236,8 @@ import Observation
 
     /// Manual endpoint or deliberate selection. The authenticated identity is checked again.
     public func choose(_ endpoint: Endpoint) {
-        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .usb else { return }
-        let expected = binding?.deviceID
+        guard !terminating, !sleeping, target?.autoSync != false, targetMode != .usb else { return }
+        let expected = target?.deviceID
         connect(channel: .wifi, expected: expected) { link in
             try await link.connect(endpoint, expectedID: expected)
         }
@@ -227,7 +270,7 @@ import Observation
     }
 
     public func pair(_ request: PairRequest) {
-        guard !terminating, !sleeping, binding?.autoSync != false, connectionMode != .usb else { return }
+        guard !terminating, !sleeping, target?.autoSync != false, targetMode != .usb else { return }
         reset()
         channel = .wifi
         state = .connecting
@@ -247,7 +290,61 @@ import Observation
         schedule(seconds: 35) { $0.fail(.pairing) }
     }
 
+    /// Closes the old session before anything else, then honors the target's own
+    /// remembered preference. Text copied before the switch is never replayed.
+    public func switchDevice(to deviceID: String) {
+        guard !terminating, bindings.contains(where: { $0.deviceID == deviceID }),
+              deviceID != activeDeviceID || addingDevice else { return }
+        leaveDevice()
+        guard saveSet(BindingSet(activeDeviceID: deviceID, devices: bindings)) else { return }
+        resumeActiveDevice()
+    }
+
+    public func beginAddingDevice(via channel: SyncChannel? = nil) {
+        guard !terminating, !sleeping else { return }
+        leaveDevice()
+        addingDevice = true
+        switch channel {
+        case .usb: searchUSB()
+        case .wifi: searchWireless()
+        case nil: state = .unbound
+        }
+    }
+
+    /// Verify a newly discovered phone directly. It still needs confirmation.
+    public func beginBindingUSB(_ device: USBDevice) {
+        guard !terminating, !sleeping, !device.serial.isEmpty, device.state == .authorized,
+              !bindings.contains(where: { $0.deviceID == device.serial }),
+              usbDevices.filter({ $0.serial == device.serial }) == [device] else { return }
+        leaveDevice()
+        addingDevice = true
+        connect(channel: .usb, expected: device.serial) { link in
+            try await link.connectUSB(device, expectedID: device.serial)
+        }
+    }
+
+    public func cancelAddingDevice() {
+        guard addingDevice, !terminating else { return }
+        leaveDevice()
+        resumeActiveDevice()
+    }
+
+    /// Backoff and USB failures belong to one device and must not affect the next.
+    private func leaveDevice() {
+        reset()
+        addingDevice = false
+        usbRetry = .ready
+        failures = 0
+    }
+
+    private func resumeActiveDevice() {
+        if binding == nil { state = .unbound }
+        else if sleeping { state = .asleep }
+        else { retry() }
+    }
+
     public func cancel() {
+        if addingDevice { cancelAddingDevice(); return }
         reset()
         if binding != nil { setAutoSync(false) }
         else { state = .unbound }
@@ -274,33 +371,59 @@ import Observation
             guard let self, self.generation == stamp else { return }
             self.fail(.network)
         }
-        if binding == nil {
-            proposed = Binding(deviceID: connected.deviceID, label: connected.label, autoSync: false)
+        guard let current = target else {
+            let known = bindings.first { $0.deviceID == connected.deviceID }
+            // Binding locks the mode to USB when the phone has no wireless debugging.
+            proposed = Binding(deviceID: connected.deviceID, label: connected.label, autoSync: false,
+                               mode: known?.mode ?? .automatic,
+                               supportsWireless: connected.supportsWireless)
             state = .confirming
-        } else {
-            beginReading()
+            return
         }
+        if current.label != connected.label || current.supportsWireless != connected.supportsWireless {
+            let updated = Binding(deviceID: current.deviceID, label: connected.label,
+                                  autoSync: current.autoSync, mode: current.mode,
+                                  supportsWireless: connected.supportsWireless)
+            guard save(updated) else { return }
+        }
+        beginReading()
     }
 
     public func confirm(autoSync: Bool) {
         guard state == .confirming, let proposed, session?.deviceID == proposed.deviceID else { return }
-        binding = proposed
+        var confirmed = proposed
+        confirmed.autoSync = autoSync
+        if !autoSync { reset() }
+        var devices = bindings
+        if let index = devices.firstIndex(where: { $0.deviceID == confirmed.deviceID }) {
+            devices[index] = confirmed
+        } else {
+            devices.append(confirmed)
+        }
+        guard saveSet(BindingSet(activeDeviceID: confirmed.deviceID, devices: devices)) else { return }
         self.proposed = nil
-        setAutoSync(autoSync)
+        addingDevice = false
+        usbRetry = .ready
+        failures = 0
+        if autoSync { beginReading() }
+        else { state = .disabled }
     }
 
     public func setAutoSync(_ enabled: Bool) {
         guard var value = binding, !terminating else { return }
-        if !enabled { reset() }
         value.autoSync = enabled
+        // The open session belongs to an unconfirmed phone. Only remember the
+        // suspended device's preference; it applies when that device resumes.
+        if addingDevice { _ = save(value); return }
+        if !enabled { reset() }
         guard save(value) else { return }
         if !enabled { state = .disabled }
         else if session == nil { retry() }
-        else if state == .confirming { beginReading() }
     }
 
     public func setConnectionMode(_ mode: ConnectionMode) {
-        guard var value = binding, mode != value.mode, !terminating else { return }
+        guard var value = binding, !addingDevice, mode != value.mode, !terminating,
+              value.supportsWireless || mode == .usb else { return }
         value.mode = mode
         guard save(value), value.autoSync, !sleeping, !clipboardDenied else { return }
         if session != nil && (mode == .automatic || (mode == .usb && channel == .usb)
@@ -313,25 +436,60 @@ import Observation
         retry()
     }
 
+    /// Replace one bound device without changing which one is active.
     private func save(_ value: Binding) -> Bool {
+        saveSet(BindingSet(activeDeviceID: activeDeviceID,
+                           devices: bindings.map { $0.deviceID == value.deviceID ? value : $0 }))
+    }
+
+    private func saveSet(_ set: BindingSet) -> Bool {
         do {
-            try store.save(value)
-            binding = value
+            try store.saveAll(set)
+            bindings = set.devices
+            activeDeviceID = set.activeDeviceID
             return true
         } catch {
             reset()
-            try? store.remove()
-            binding = nil
+            try? store.removeAll()
+            bindings = []
+            activeDeviceID = nil
+            addingDevice = false
             state = .blocked(.storage)
             return false
         }
     }
 
+    /// Forget the active device, or clear an unreadable record when there is none.
     public func forget() {
-        reset()
-        binding = nil
-        do { try store.remove(); state = .unbound }
+        if let activeDeviceID { forget(deviceID: activeDeviceID); return }
+        leaveDevice()
+        bindings = []
+        do { try store.removeAll(); state = .unbound }
         catch { state = .blocked(.storage) }
+    }
+
+    public func forget(deviceID: String) {
+        guard !terminating, bindings.contains(where: { $0.deviceID == deviceID }) else { return }
+        let remaining = bindings.filter { $0.deviceID != deviceID }
+        guard deviceID == activeDeviceID else {
+            _ = saveSet(BindingSet(activeDeviceID: activeDeviceID, devices: remaining))
+            return
+        }
+        let next = nextDeviceAfterForgetting(deviceID)
+        leaveDevice()
+        guard saveSet(BindingSet(activeDeviceID: next?.deviceID, devices: remaining)) else { return }
+        resumeActiveDevice()
+    }
+
+    /// The device that takes over if this one is forgotten: the next in the list,
+    /// or the previous one after the last. Nil when it's the only device, or isn't
+    /// active and so needs no replacement.
+    public func nextDeviceAfterForgetting(_ deviceID: String) -> Binding? {
+        guard deviceID == activeDeviceID,
+              let index = bindings.firstIndex(where: { $0.deviceID == deviceID }) else { return nil }
+        var remaining = bindings
+        remaining.remove(at: index)
+        return remaining.isEmpty ? nil : remaining[min(index, remaining.count - 1)]
     }
 
     public func sleep() {
@@ -364,7 +522,7 @@ import Observation
     private func lockChanged(_ value: Bool) {
         guard value != locked else { return }
         locked = value
-        guard binding?.autoSync == true else { return }
+        guard target?.autoSync == true else { return }
         // Close rather than keep a potentially pending write across the lock boundary.
         if value && sender != nil { fail(.network); return }
         if value { stopReading(); state = .locked }
@@ -372,7 +530,8 @@ import Observation
     }
 
     private func beginReading() {
-        guard !terminating, !sleeping, binding?.autoSync == true, session != nil else { return }
+        guard !terminating, !sleeping, let target, target.autoSync,
+              session?.deviceID == target.deviceID else { return }
         failures = 0
         observeUSB()
         if locked { state = .locked; return }
@@ -451,7 +610,7 @@ import Observation
         let uncertain = sender != nil
         let failedEndpoint = lastEndpoint
         let failedChannel = channel
-        if failedChannel == .usb, binding?.autoSync == true, connectionMode == .automatic,
+        if failedChannel == .usb, target?.autoSync == true, targetMode == .automatic,
            !readingClipboard, problem != .missingAgent, problem != .storage {
             // Avoid repeatedly tearing down healthy Wi-Fi for an incompatible
             // USB transport. Removal, a new authorization or manual retry resets it.
@@ -466,7 +625,7 @@ import Observation
         channel = failedChannel
         clipboardDenied = readingClipboard
         if uncertain { delivery = .unknown }
-        guard binding?.autoSync == true, Self.canRetry(problem) else {
+        guard target?.autoSync == true, Self.canRetry(problem) else {
             state = .blocked(problem)
             observeUSB()
             return
@@ -506,6 +665,8 @@ import Observation
     private func stopObservingUSB() {
         usbObserver?.cancel()
         usbObserver = nil
+        usbRefresh?.cancel()
+        usbRefresh = nil
         usbDevices = []
         usbProblem = nil
     }
