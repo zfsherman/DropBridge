@@ -283,7 +283,8 @@ private final class LinkJob: Sendable {
                     try communicate(agent, deadline: deadline, heartbeat: environment.heartbeat) { locked in
                         opened = true
                         result.resume(returning: Session(id: id, deviceID: target.serial, label: target.model,
-                                                        locked: locked, events: events.stream))
+                                                        locked: locked, events: events.stream,
+                                                        supportsWireless: target.supportsWireless))
                     }
                 } catch {
                     // Report a lost ACK or heartbeat before the bounded remote cleanup.
