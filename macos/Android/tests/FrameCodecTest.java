@@ -191,13 +191,20 @@ public final class FrameCodecTest {
         }
     }
 
-    public static void main(String[] args) throws IOException {
+    private static void prepareSharedMemoryTolerance() throws Exception {
+        // Host JVM lacks com.android.internal.os.ApplicationSharedMemory (same as Android API 29-35).
+        ShellContext.prepareSharedMemory();
+        check(true);
+    }
+
+    public static void main(String[] args) throws Exception {
         heartbeatAndQuit();
         roundTrips();
         writeFailures();
         lockDuringPartialFrame();
         rejectReplay();
         malformedFrames();
+        prepareSharedMemoryTolerance();
         System.out.println("FrameCodecTest passed (" + checks + " checks)");
     }
 }

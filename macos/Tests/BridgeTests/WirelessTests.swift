@@ -613,6 +613,9 @@ struct USBLinkTests {
     }
 
     @Test func usbReportsAndroid10CapabilityAndModelFallbacks() async throws {
+        #expect(AdbTarget.sanitizeLabel(" Redmi\u{0007}\u{202E} 8A\n") == "Redmi 8A")
+        #expect(AdbTarget.sanitizeLabel(String(repeating: "A", count: 80)).count == 64)
+        #expect(AdbTarget.sanitizeLabel("\u{200F}\u{0007}   ").isEmpty)
         for (mode, label, wireless) in [("redmi", "Redmi 8A", false), ("deviceOnly", "olivelite", true),
                                         ("noModel", "Android", true)] {
             let fixture = try WirelessFixture(mode)

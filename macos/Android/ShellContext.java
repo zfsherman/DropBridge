@@ -60,12 +60,12 @@ final class ShellContext implements ClipboardAgent.Device {
         return new ShellContext(shell);
     }
 
-    private static void prepareSharedMemory() throws ReflectiveOperationException {
+    static void prepareSharedMemory() throws ReflectiveOperationException {
         Class<?> memory;
         try {
             memory = Class.forName("com.android.internal.os.ApplicationSharedMemory");
         } catch (ClassNotFoundException absent) {
-            return; // API 29–34 do not require application shared memory.
+            return; // API 29–35 do not require application shared memory.
         }
         try {
             memory.getMethod("getInstance").invoke(null);

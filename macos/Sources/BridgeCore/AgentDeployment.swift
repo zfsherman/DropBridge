@@ -110,12 +110,21 @@ struct AdbTarget {
               ["", "0"].contains(try prop("ro.kernel.qemu")),
               ["", "0"].contains(try prop("ro.boot.qemu")) else { throw Problem.identity }
         serial = device
-        let productModel = try prop("ro.product.model")
-        let productDevice = try prop("ro.product.device")
+        let productModel = Self.sanitizeLabel(try prop("ro.product.model"))
+        let productDevice = Self.sanitizeLabel(try prop("ro.product.device"))
         guard try !prop("ro.product.manufacturer").isEmpty,
               let sdk = Int(try prop("ro.build.version.sdk")), sdk >= 29 else { throw Problem.incompatible }
         model = [productModel, productDevice].first { !$0.isEmpty } ?? "Android"
         supportsWireless = sdk >= 30
+    }
+
+    static func sanitizeLabel(_ value: String) -> String {
+        let excluded = CharacterSet.controlCharacters.union(.newlines)
+        let scalars = value.unicodeScalars.filter {
+            !excluded.contains($0) && $0.properties.generalCategory != .format
+        }
+        let cleaned = String(scalars).trimmingCharacters(in: .whitespaces)
+        return String(cleaned.prefix(64))
     }
 
     private func path(_ id: UUID) -> String { "/data/local/tmp/dropbridge-" + id.uuidString }
