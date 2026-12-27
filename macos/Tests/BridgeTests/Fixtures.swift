@@ -17,14 +17,24 @@ import BridgeCore
 }
 
 @MainActor final class TestStore: BindingStore {
-    var saved: Binding?
-    var failSave = false
-    func load() -> Binding? { saved }
-    func save(_ value: Binding) throws {
-        if failSave { throw Problem.storage }
-        saved = value
+    var savedSet = BindingSet()
+    var saved: Binding? {
+        get { savedSet.active }
+        set {
+            if let newValue {
+                savedSet = BindingSet(activeDeviceID: newValue.deviceID, devices: [newValue])
+            } else {
+                savedSet = BindingSet()
+            }
+        }
     }
-    func remove() { saved = nil }
+    var failSave = false
+    func loadAll() -> BindingSet { savedSet }
+    func saveAll(_ value: BindingSet) throws {
+        if failSave { throw Problem.storage }
+        savedSet = value
+    }
+    func removeAll() { savedSet = BindingSet() }
 }
 
 actor TestLink: PhoneLink {

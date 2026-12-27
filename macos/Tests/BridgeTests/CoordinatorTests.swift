@@ -296,4 +296,65 @@ struct CoordinatorTests {
         try store.remove()
         #expect(try store.load() == nil)
     }
+
+    @Test func multiDeviceStoreMigratesLegacyV1AndRevokesStaleConsent() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let permit = UUID()
+        let v1 = #"{"value":{"deviceID":"pix1","label":"Pixel 6","autoSync":true},"permit":"\#(permit.uuidString)"}"#
+        let file = dir.appendingPathComponent("device.json")
+        try Data(v1.utf8).write(to: file)
+        defaults.set(permit.uuidString, forKey: "autoSyncConsent-" + dir.path)
+
+        let store = FileBindingStore(directory: dir, defaults: defaults)
+        let migrated = try store.loadAll()
+        #expect(migrated.activeDeviceID == "pix1")
+        #expect(migrated.devices == [Binding(deviceID: "pix1", label: "Pixel 6", autoSync: true,
+                                             mode: .automatic, supportsWireless: true)])
+
+        defaults.removeObject(forKey: "autoSyncConsent-" + dir.path)
+        let revoked = try store.loadAll()
+        #expect(revoked.active?.autoSync == false)
+    }
+
+    @Test func multiDeviceStorePersistsSetEnforcesAPI29USBOnlyAndRejectsCorruptRecords() throws {
+        let suite = UUID().uuidString
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(suite)
+        defer {
+            defaults.removePersistentDomain(forName: suite)
+            try? FileManager.default.removeItem(at: dir)
+        }
+        let store = FileBindingStore(directory: dir, defaults: defaults)
+        let pixel = Binding(deviceID: "pix1", label: "Pixel 6", autoSync: true, mode: .automatic, supportsWireless: true)
+        let redmi = Binding(deviceID: "redmi1", label: "Redmi 8A", autoSync: false, mode: .wifi, supportsWireless: false)
+        #expect(redmi.mode == .usb && redmi.effectiveMode == .usb)
+        try store.saveAll(BindingSet(activeDeviceID: "redmi1", devices: [pixel, redmi]))
+
+        let loaded = try store.loadAll()
+        #expect(loaded.activeDeviceID == "redmi1")
+        #expect(loaded.devices == [pixel, redmi])
+        let file = dir.appendingPathComponent("device.json")
+        let attrs = try FileManager.default.attributesOfItem(atPath: file.path)
+        #expect(attrs[.posixPermissions] as? Int == 0o600)
+
+        let bytes = try Data(contentsOf: file)
+        try store.removeAll()
+        try bytes.write(to: file)
+        let replayed = try store.loadAll()
+        #expect(replayed.devices.allSatisfy { !$0.autoSync })
+
+        let duplicate = BindingSet(activeDeviceID: "pix1", devices: [pixel, pixel])
+        #expect(throws: Problem.storage) { try store.saveAll(duplicate) }
+
+        try store.saveAll(BindingSet())
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(try store.loadAll() == BindingSet())
+    }
 }
