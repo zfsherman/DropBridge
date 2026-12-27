@@ -275,4 +275,244 @@ struct USBMenuTests {
         #expect(source.reads == 0)
         await unavailable.coordinator.quit()
     }
+
+    @Test func actionableUSBBannersFollowPriorityAndBindFlowRestoresActive() async throws {
+        let pixel = BridgeCore.Binding(deviceID: phone.serial, label: "Pixel 6", autoSync: true)
+        let redmiBound = BridgeCore.Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: false,
+                                            mode: .usb, supportsWireless: false)
+        let redmiAuth = USBDevice(serial: "21e728130807", label: "Redmi 8A", state: .authorized)
+        let redmiUnauth = USBDevice(serial: "21e728130807", label: "Redmi 8A", state: .unauthorized)
+        let redmiOffline = USBDevice(serial: "21e728130807", label: "Redmi 8A", state: .offline)
+        let newAuth = USBDevice(serial: "new0807", label: "Redmi Note", state: .authorized)
+        let newUnauth = USBDevice(serial: "new0807", label: "Android", state: .unauthorized)
+        let newOffline = USBDevice(serial: "new0807", label: "Android", state: .offline)
+
+        // Priority 2: bound authorized wins over unbound authorized.
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmiBound])
+        let boundModel = menu(MenuLink(devices: [newAuth, redmiAuth]))
+        try await until { boundModel.coordinator.state == .ready && !boundModel.coordinator.usbDevices.isEmpty }
+        #expect(boundModel.deviceBanner == DeviceBanner(
+            message: "已接入 Redmi 8A", symbol: "cable.connector", style: .neutral,
+            action: .switchDevice(redmiBound.deviceID), deviceName: "Redmi 8A"
+        ))
+        boundModel.performBannerAction(.switchDevice(redmiBound.deviceID))
+        #expect(boundModel.coordinator.activeDeviceID == redmiBound.deviceID)
+        #expect(boundModel.coordinator.state == .disabled)
+        await boundModel.coordinator.quit()
+
+        // Priority 2: bound unauthorized / offline have no switch button.
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmiBound])
+        let boundUnauthModel = menu(MenuLink(devices: [redmiUnauth]))
+        try await until { boundUnauthModel.coordinator.state == .ready && !boundUnauthModel.coordinator.usbDevices.isEmpty }
+        #expect(boundUnauthModel.deviceBanner?.message == "已接入 Redmi 8A，请在手机上允许 USB 调试")
+        #expect(boundUnauthModel.deviceBanner?.action == nil)
+        await boundUnauthModel.coordinator.quit()
+
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmiBound])
+        let boundOfflineModel = menu(MenuLink(devices: [redmiOffline]))
+        try await until { boundOfflineModel.coordinator.state == .ready && !boundOfflineModel.coordinator.usbDevices.isEmpty }
+        #expect(boundOfflineModel.deviceBanner?.message == "Redmi 8A USB 离线，请重新插拔数据线")
+        #expect(boundOfflineModel.deviceBanner?.action == nil)
+        await boundOfflineModel.coordinator.quit()
+
+        // Priority 3: unbound authorized / unauthorized / offline.
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel])
+        let unboundAuthModel = menu(MenuLink(devices: [newAuth]))
+        try await until { unboundAuthModel.coordinator.state == .ready && !unboundAuthModel.coordinator.usbDevices.isEmpty }
+        #expect(unboundAuthModel.deviceBanner == DeviceBanner(
+            message: "发现新 USB 设备 Redmi Note", symbol: "exclamationmark.circle", style: .caution,
+            action: .bindUSB(newAuth), deviceName: "Redmi Note"
+        ))
+        unboundAuthModel.performBannerAction(.bindUSB(newAuth))
+        #expect(unboundAuthModel.coordinator.addingDevice)
+        #expect(!unboundAuthModel.showsDevicePanel)
+        #expect(unboundAuthModel.coordinator.channel == .usb)
+        unboundAuthModel.back()
+        #expect(!unboundAuthModel.coordinator.addingDevice)
+        #expect(unboundAuthModel.coordinator.activeDeviceID == pixel.deviceID)
+        // Pitfall #3: when addingDevice is true, usbDiscovery uses expectedID: nil.
+        unboundAuthModel.performBannerAction(.addUSB)
+        try await until { !unboundAuthModel.coordinator.usbDevices.isEmpty }
+        #expect(unboundAuthModel.usbDiscovery == .choose)
+        unboundAuthModel.back()
+        await unboundAuthModel.coordinator.quit()
+
+        let unboundUnauthModel = menu(MenuLink(devices: [newUnauth]))
+        try await until { unboundUnauthModel.coordinator.state == .ready && !unboundUnauthModel.coordinator.usbDevices.isEmpty }
+        #expect(unboundUnauthModel.deviceBanner == DeviceBanner(
+            message: "发现新 USB 设备，允许调试后可绑定", symbol: "exclamationmark.circle", style: .caution,
+            action: .addUSB, deviceName: nil
+        ))
+        await unboundUnauthModel.coordinator.quit()
+
+        let unboundOfflineModel = menu(MenuLink(devices: [newOffline]))
+        try await until { unboundOfflineModel.coordinator.state == .ready && !unboundOfflineModel.coordinator.usbDevices.isEmpty }
+        #expect(unboundOfflineModel.deviceBanner?.message == "发现离线 USB 设备，请重新插拔数据线")
+        #expect(unboundOfflineModel.deviceBanner?.action == nil)
+        await unboundOfflineModel.coordinator.quit()
+
+        // Priority 1: active device USB problem wins over unbound device.
+        let problemModel = menu(MenuLink(devices: [pending, newAuth]))
+        try await until { problemModel.coordinator.state == .ready && !problemModel.coordinator.usbDevices.isEmpty }
+        #expect(problemModel.deviceBanner?.action == nil)
+        #expect(problemModel.deviceBanner?.message.contains("允许") == true)
+        await problemModel.coordinator.quit()
+
+        // P2-5: unbound authorized beats offline/unauthorized bound; unbound unauthorized beats bound unauthorized/offline.
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmiBound])
+        let unboundOverOffline = menu(MenuLink(devices: [redmiOffline, newAuth]))
+        try await until { unboundOverOffline.coordinator.state == .ready && !unboundOverOffline.coordinator.usbDevices.isEmpty }
+        #expect(unboundOverOffline.deviceBanner?.action == .bindUSB(newAuth))
+        await unboundOverOffline.coordinator.quit()
+
+        let unauthUnboundOverBound = menu(MenuLink(devices: [redmiUnauth, newUnauth]))
+        try await until { unauthUnboundOverBound.coordinator.state == .ready && !unauthUnboundOverBound.coordinator.usbDevices.isEmpty }
+        #expect(unauthUnboundOverBound.deviceBanner?.action == .addUSB)
+        #expect(unauthUnboundOverBound.usbNotice == "已接入其他 USB 设备，可在连接设置中切换或绑定。")
+        await unauthUnboundOverBound.coordinator.quit()
+    }
+
+    @Test func activeUSBOnlyMismatchShowsActionableBannerAndWaitingStatus() async throws {
+        let redmi = BridgeCore.Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: true,
+                                       mode: .usb, supportsWireless: false)
+        let pixelBound = BridgeCore.Binding(deviceID: phone.serial, label: "Pixel 6", autoSync: false)
+        let unboundPhone = USBDevice(serial: "new0807", label: "Pixel 8", state: .authorized)
+
+        // Bound other phone attached while active USB-only device is unplugged.
+        store.savedSet = BindingSet(activeDeviceID: redmi.deviceID, devices: [redmi, pixelBound])
+        let boundModel = menu(MenuLink(devices: [phone]))
+        try await until { boundModel.coordinator.state == .searching && !boundModel.coordinator.usbDevices.isEmpty }
+        #expect(boundModel.statusTitle == "等待 USB 连接")
+        #expect(boundModel.deviceBanner == DeviceBanner(
+            message: "已接入 Pixel 6", symbol: "cable.connector", style: .neutral,
+            action: .switchDevice(pixelBound.deviceID), deviceName: "Pixel 6"
+        ))
+        await boundModel.coordinator.quit()
+
+        // Unbound new phone attached while active USB-only device is unplugged.
+        store.savedSet = BindingSet(activeDeviceID: redmi.deviceID, devices: [redmi])
+        let unboundModel = menu(MenuLink(devices: [unboundPhone]))
+        try await until { unboundModel.coordinator.state == .searching && !unboundModel.coordinator.usbDevices.isEmpty }
+        #expect(unboundModel.statusTitle == "等待 USB 连接")
+        #expect(unboundModel.deviceBanner == DeviceBanner(
+            message: "发现新 USB 设备 Pixel 8", symbol: "exclamationmark.circle", style: .caution,
+            action: .bindUSB(unboundPhone), deviceName: "Pixel 8"
+        ))
+        await unboundModel.coordinator.quit()
+    }
+
+    @Test func addingUSBPrioritizesUnauthorizedUnboundOverAlreadyBoundPhone() async throws {
+        let pixel = BridgeCore.Binding(deviceID: phone.serial, label: "Pixel 6", autoSync: false)
+        let newUnauth = USBDevice(serial: "new0807", label: "Android", state: .unauthorized)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel])
+        let model = menu(MenuLink(devices: [phone, newUnauth]))
+        model.beginAddingDevice(via: .usb)
+        try await until { model.coordinator.usbDevices.count == 2 }
+        #expect(model.usbDiscovery == .unauthorized)
+        await model.coordinator.quit()
+    }
+
+    @Test func panelOpenRefreshesUSBWithoutScanningWhenClosed() async throws {
+        actor CountingUSBLink: PhoneLink {
+            let wireless = TestLink()
+            var scans = 0
+            let devices: [USBDevice]
+            init(devices: [USBDevice]) { self.devices = devices }
+            func count() -> Int { scans }
+            func usbDevices() async -> [USBDevice] {
+                scans += 1
+                return devices
+            }
+            func connectUSB(_ device: USBDevice, expectedID: String?) async -> Session {
+                await wireless.connect(TestLink.endpoint, expectedID: expectedID)
+            }
+            func discover() async -> AsyncStream<[Candidate]> { await wireless.discover() }
+            func pair(_ request: PairRequest) {}
+            func connect(_ endpoint: Endpoint, expectedID: String?) async -> Session {
+                await wireless.connect(endpoint, expectedID: expectedID)
+            }
+            func write(_ frame: TextFrame, in session: Session) throws -> Ack { throw Problem.write }
+            func close(_ session: Session) async { await wireless.close(session) }
+            func shutdown() async { await wireless.shutdown() }
+        }
+
+        let redmiAuth = USBDevice(serial: "21e728130807", label: "Redmi 8A", state: .authorized)
+        store.savedSet = BindingSet(
+            activeDeviceID: phone.serial,
+            devices: [BridgeCore.Binding(deviceID: phone.serial, label: "Pixel 6", autoSync: false)]
+        )
+        let link = CountingUSBLink(devices: [redmiAuth])
+        let coordinator = Coordinator(link: link, source: source, store: store, automaticTimers: false)
+        coordinator.launch()
+        let model = MenuModel(coordinator: coordinator)
+
+        // Closed panel: zero passive scans.
+        #expect(await link.count() == 0)
+        #expect(model.deviceBanner == nil)
+
+        // Opening panel triggers one passive scan and surfaces the banner.
+        model.panelDidOpen()
+        try await until { model.deviceBanner != nil }
+        let afterOpen = await link.count()
+        #expect(afterOpen == 1)
+
+        // Pausing while open refreshes immediately.
+        model.setAutoSync(false)
+        try await until { !model.coordinator.usbDevices.isEmpty }
+        let afterPauseOpen = await link.count()
+        #expect(afterPauseOpen >= 2)
+
+        // Returning from addingDevice while open also refreshes the USB banner.
+        model.beginAddingDevice()
+        model.back()
+        try await until { !model.coordinator.usbDevices.isEmpty }
+        let afterBackOpen = await link.count()
+        #expect(afterBackOpen > afterPauseOpen)
+
+        // Closing suppresses future passive scans deterministically (no sleep).
+        model.panelDidClose()
+        model.setAutoSync(false)
+        await Task.yield()
+        #expect(coordinator.usbRefresh == nil)
+        #expect(coordinator.usbObserver == nil)
+        #expect(await link.count() == afterBackOpen)
+        await coordinator.quit()
+    }
+
+    @Test func android10ModeLockConsentCopyAndSettingsWidth() async throws {
+        let pixel = BridgeCore.Binding(deviceID: phone.serial, label: "Pixel 6", autoSync: true)
+        let redmi = BridgeCore.Binding(deviceID: "21e728130807",
+                                       label: "Xiaomi Redmi 8A Long Device Name",
+                                       autoSync: false, mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: redmi.deviceID, devices: [pixel, redmi])
+        let model = menu(MenuLink(devices: []))
+        #expect(!model.showWirelessOptions)
+        #expect(model.connectionModeHint == "Android 10 仅支持 USB 调试。")
+        model.setConnectionMode(.wifi)
+        model.setConnectionMode(.automatic)
+        #expect(model.coordinator.connectionMode == .usb)
+
+        let consentOn = ConsentCopy(proposed: redmi, addingDevice: true, original: pixel)
+        #expect(consentOn.channelNote == "此设备为 Android 10，将通过 USB 调试同步。")
+        #expect(consentOn.returnNote == "Pixel 6 的同步已暂停，返回后恢复。")
+        var pixelOff = pixel
+        pixelOff.autoSync = false
+        let consentOff = ConsentCopy(proposed: redmi, addingDevice: true, original: pixelOff)
+        #expect(consentOff.returnNote == "返回后，Pixel 6 的同步仍会保持关闭。")
+
+        let panel = ConnectionView(model: model, icon: MenuBarIcon.makeImage(), chooseADB: {}, close: {}, resize: { _ in })
+        let locked = NSHostingView(rootView: panel.modePicker.fixedSize())
+        #expect(locked.fittingSize.width > 0)
+        #expect(locked.fittingSize.width <= 324 - 2 * 18)
+
+        let forgetLabel = NSHostingView(rootView: panel.forgetButtonLabel().fixedSize())
+        #expect(forgetLabel.fittingSize.width >= 44)
+        #expect(forgetLabel.fittingSize.height >= 32)
+
+        let settingsSize = NSHostingController(rootView: panel.settings)
+            .sizeThatFits(in: CGSize(width: 324, height: 2000))
+        #expect(settingsSize.width <= 324)
+        #expect(settingsSize.height > 200)
+        await model.coordinator.quit()
+    }
 }

@@ -23,18 +23,23 @@ public struct USBDevice: Identifiable, Equatable, Sendable {
     }
 }
 
-public struct Binding: Codable, Equatable, Sendable {
+public struct Binding: Codable, Equatable, Sendable, Identifiable {
     public let deviceID: String
     public let label: String
     public var autoSync: Bool
-
     public var mode: ConnectionMode
+    public var supportsWireless: Bool
 
-    public init(deviceID: String, label: String, autoSync: Bool, mode: ConnectionMode = .automatic) {
+    public var id: String { deviceID }
+    public var effectiveMode: ConnectionMode { supportsWireless ? mode : .usb }
+
+    public init(deviceID: String, label: String, autoSync: Bool,
+                mode: ConnectionMode = .automatic, supportsWireless: Bool = true) {
         self.deviceID = deviceID
         self.label = label
         self.autoSync = autoSync
-        self.mode = mode
+        self.supportsWireless = supportsWireless
+        self.mode = supportsWireless ? mode : .usb
     }
 
     public init(from decoder: Decoder) throws {
@@ -42,7 +47,29 @@ public struct Binding: Codable, Equatable, Sendable {
         deviceID = try fields.decode(String.self, forKey: .deviceID)
         label = try fields.decode(String.self, forKey: .label)
         autoSync = try fields.decode(Bool.self, forKey: .autoSync)
-        mode = try fields.decodeIfPresent(ConnectionMode.self, forKey: .mode) ?? .automatic
+        supportsWireless = try fields.decodeIfPresent(Bool.self, forKey: .supportsWireless) ?? true
+        let decodedMode = try fields.decodeIfPresent(ConnectionMode.self, forKey: .mode)
+            ?? (supportsWireless ? .automatic : .usb)
+        mode = supportsWireless ? decodedMode : .usb
+    }
+}
+
+public struct BindingSet: Codable, Equatable, Sendable {
+    public var activeDeviceID: String?
+    public var devices: [Binding]
+
+    public var active: Binding? {
+        guard let activeDeviceID else { return nil }
+        return devices.first { $0.deviceID == activeDeviceID }
+    }
+
+    public init(activeDeviceID: String? = nil, devices: [Binding] = []) {
+        self.devices = devices
+        if let activeDeviceID, devices.contains(where: { $0.deviceID == activeDeviceID }) {
+            self.activeDeviceID = activeDeviceID
+        } else {
+            self.activeDeviceID = devices.first?.deviceID
+        }
     }
 }
 
@@ -114,12 +141,15 @@ public struct Session: Sendable {
     public let id: UUID
     public let deviceID: String
     public let label: String
+    public let supportsWireless: Bool
     public let locked: Bool
     public let events: AsyncStream<PhoneEvent>
-    public init(id: UUID, deviceID: String, label: String, locked: Bool, events: AsyncStream<PhoneEvent>) {
+    public init(id: UUID, deviceID: String, label: String, locked: Bool,
+                events: AsyncStream<PhoneEvent>, supportsWireless: Bool = true) {
         self.id = id
         self.deviceID = deviceID
         self.label = label
+        self.supportsWireless = supportsWireless
         self.locked = locked
         self.events = events
     }

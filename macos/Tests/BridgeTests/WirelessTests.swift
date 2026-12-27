@@ -174,17 +174,28 @@ private final class WirelessFixture: Sendable {
     fi
     [ "$1" = shell ] && [ "$2" = -T ] || bad
     shift 2
+    model='Pixel 6' device=oriole manufacturer=Google sdk=37
+    case "$mode" in
+      redmi) model='  Redmi 8A  ' device=olivelite manufacturer=Xiaomi sdk=' 29 ' ;;
+      samsung) model='Galaxy S24' device=e1s manufacturer=Samsung sdk=34 ;;
+      android11) model='Galaxy S20' device=x1s manufacturer=Samsung sdk=30 ;;
+      deviceOnly) model='' device=' olivelite ' ;;
+      noModel) model='  ' device='' ;;
+      noManufacturer) manufacturer='  ' ;;
+      invalidSDK) sdk='34x' ;;
+      old) sdk=28 ;;
+    esac
     case "$*" in
       "dumpsys adb")
         [ "$port" != 5037 ] || bad
         if [ "$mode" = wrongtls ]; then echo "tls_port: 32566"; else echo "  tls_port: 32567"; fi ;;
       "getprop ro.serialno") event serial; if [ "$mode" = wrongserial ]; then echo OTHER; else echo TEST123; fi ;;
       "getprop ro.kernel.qemu") if [ "$mode" = emulator ]; then echo 1; else echo 0; fi ;;
-      "getprop ro.boot.qemu") echo ;;
-      "getprop ro.product.model") echo 'Pixel 6' ;;
-      "getprop ro.product.device") echo oriole ;;
-      "getprop ro.product.manufacturer") echo Google ;;
-      "getprop ro.build.version.sdk") if [ "$mode" = old ]; then echo 36; else echo 37; fi ;;
+      "getprop ro.boot.qemu") if [ "$mode" = bootEmulator ]; then echo 1; else echo; fi ;;
+      "getprop ro.product.model") echo "$model" ;;
+      "getprop ro.product.device") echo "$device" ;;
+      "getprop ro.product.manufacturer") echo "$manufacturer" ;;
+      "getprop ro.build.version.sdk") echo "$sdk" ;;
       "mkdir -m 700 /data/local/tmp/dropbridge-"*) echo "$4" > remote; event mkdir ;;
       "chmod 0444 "*) event readonly ;;
       "stat -c %a "*) if [ "$mode" = writable ]; then echo 644; else echo 444; fi ;;
@@ -385,13 +396,31 @@ struct WirelessTests {
     }
 
     @Test func rejectsUnverifiedTargetsBeforeUpload() async throws {
-        for (mode, problem) in [("wrongtls", Problem.identity), ("emulator", .identity), ("old", .incompatible),
+        for (mode, problem) in [("wrongtls", Problem.identity), ("emulator", .identity), ("bootEmulator", .identity),
+                                ("old", .incompatible), ("redmi", .incompatible),
+                                ("noManufacturer", .incompatible), ("invalidSDK", .incompatible),
                                 ("denied", .permission), ("unauthorized", .authorization)] {
             let fixture = try WirelessFixture(mode)
             let link = WirelessLink(environment: fixture.environment)
             await #expect(throws: problem) { try await link.connect(phone, expectedID: "TEST123") }
             #expect(!fixture.trace.contains("push"))
             #expect(fixture.trace.last == "stop")
+        }
+    }
+
+    @Test func android11AndLaterSupportBothTransports() async throws {
+        for (mode, label) in [("android11", "Galaxy S20"), ("samsung", "Galaxy S24")] {
+            let fixture = try WirelessFixture(mode)
+            let link = WirelessLink(environment: fixture.environment)
+            let usb = try await link.connectUSB(usbPhone, expectedID: "TEST123")
+            #expect(usb.label == label)
+            #expect(usb.supportsWireless)
+            await link.close(usb)
+            let wifi = try await link.connect(phone, expectedID: "TEST123")
+            #expect(wifi.label == label)
+            #expect(wifi.supportsWireless)
+            await link.close(wifi)
+            #expect(!fixture.trace.contains("unexpected"))
         }
     }
 
@@ -583,8 +612,25 @@ struct USBLinkTests {
         #expect(!fixture.trace.contains("unexpected"))
     }
 
+    @Test func usbReportsAndroid10CapabilityAndModelFallbacks() async throws {
+        #expect(AdbTarget.sanitizeLabel(" Redmi\u{0007}\u{202E} 8A\n") == "Redmi 8A")
+        #expect(AdbTarget.sanitizeLabel(String(repeating: "A", count: 80)).count == 64)
+        #expect(AdbTarget.sanitizeLabel("\u{200F}\u{0007}   ").isEmpty)
+        for (mode, label, wireless) in [("redmi", "Redmi 8A", false), ("deviceOnly", "olivelite", true),
+                                        ("noModel", "Android", true)] {
+            let fixture = try WirelessFixture(mode)
+            let link = WirelessLink(environment: fixture.environment)
+            let session = try await link.connectUSB(usbPhone, expectedID: "TEST123")
+            #expect(session.label == label)
+            #expect(session.supportsWireless == wireless)
+            await link.close(session)
+            #expect(!fixture.trace.contains("unexpected"))
+        }
+    }
+
     @Test func usbChecksIdentityAndServerVersionBeforeDeployment() async throws {
-        for (mode, problem) in [("wrongserial", Problem.identity), ("emulator", .identity), ("old", .incompatible),
+        for (mode, problem) in [("wrongserial", Problem.identity), ("emulator", .identity), ("bootEmulator", .identity),
+                                ("old", .incompatible), ("noManufacturer", .incompatible), ("invalidSDK", .incompatible),
                                 ("unauthorized", .authorization), ("offline", .network), ("versionMismatch", .incompatible),
                                 ("usbChanged", .identity), ("usbLost", .notFound)] {
             let fixture = try WirelessFixture(mode)

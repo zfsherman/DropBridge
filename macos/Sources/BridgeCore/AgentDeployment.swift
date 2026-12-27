@@ -71,6 +71,7 @@ struct AdbTarget {
     let transport: String
     let serial: String
     let model: String
+    let supportsWireless: Bool
 
     var selector: [String] { ["-t", transport] }
     var shell: [String] { selector + ["shell", "-T"] }
@@ -85,6 +86,7 @@ struct AdbTarget {
         let dump = try server.run(["-t", id, "shell", "-T", "dumpsys", "adb"], until: deadline)
         try AdbServer.verifyTLS(dump, port: endpoint.port)
         try self.init(server: server, id: id, expected: expected, hint: hint, until: deadline)
+        guard supportsWireless else { throw Problem.incompatible }
     }
 
     init(usb: USBTransport, executable: URL, wake: Int32, expected: String?,
@@ -108,10 +110,21 @@ struct AdbTarget {
               ["", "0"].contains(try prop("ro.kernel.qemu")),
               ["", "0"].contains(try prop("ro.boot.qemu")) else { throw Problem.identity }
         serial = device
-        model = try prop("ro.product.model")
-        guard model == "Pixel 6", try prop("ro.product.device") == "oriole",
-              try prop("ro.product.manufacturer") == "Google",
-              try prop("ro.build.version.sdk") == "37" else { throw Problem.incompatible }
+        let productModel = Self.sanitizeLabel(try prop("ro.product.model"))
+        let productDevice = Self.sanitizeLabel(try prop("ro.product.device"))
+        guard try !prop("ro.product.manufacturer").isEmpty,
+              let sdk = Int(try prop("ro.build.version.sdk")), sdk >= 29 else { throw Problem.incompatible }
+        model = [productModel, productDevice].first { !$0.isEmpty } ?? "Android"
+        supportsWireless = sdk >= 30
+    }
+
+    static func sanitizeLabel(_ value: String) -> String {
+        let excluded = CharacterSet.controlCharacters.union(.newlines)
+        let scalars = value.unicodeScalars.filter {
+            !excluded.contains($0) && $0.properties.generalCategory != .format
+        }
+        let cleaned = String(scalars).trimmingCharacters(in: .whitespaces)
+        return String(cleaned.prefix(64))
     }
 
     private func path(_ id: UUID) -> String { "/data/local/tmp/dropbridge-" + id.uuidString }

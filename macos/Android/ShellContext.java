@@ -15,7 +15,7 @@ import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.Objects;
 
-/** Pixel 6 / Android 17: isolate all app_process-specific initialization here. */
+/** Android 10+ (API 29+): isolate all app_process-specific initialization here. */
 final class ShellContext implements ClipboardAgent.Device {
     private static final String SHELL = "com.android.shell";
     private final ClipboardManager clipboard;
@@ -60,8 +60,13 @@ final class ShellContext implements ClipboardAgent.Device {
         return new ShellContext(shell);
     }
 
-    private static void prepareSharedMemory() throws ReflectiveOperationException {
-        Class<?> memory = Class.forName("com.android.internal.os.ApplicationSharedMemory");
+    static void prepareSharedMemory() throws ReflectiveOperationException {
+        Class<?> memory;
+        try {
+            memory = Class.forName("com.android.internal.os.ApplicationSharedMemory");
+        } catch (ClassNotFoundException absent) {
+            return; // API 29–35 do not require application shared memory.
+        }
         try {
             memory.getMethod("getInstance").invoke(null);
         } catch (InvocationTargetException failure) {
@@ -78,6 +83,7 @@ final class ShellContext implements ClipboardAgent.Device {
     @Override public boolean writeIfUnlocked(String label, String text) {
         ClipData clip = ClipData.newPlainText(label, text);
         PersistableBundle extras = new PersistableBundle();
+        // javac inlines the string, so API 29+ needs no runtime field lookup.
         extras.putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true);
         clip.getDescription().setExtras(extras);
 

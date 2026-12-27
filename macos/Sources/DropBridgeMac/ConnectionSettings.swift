@@ -1,21 +1,63 @@
+import BridgeCore
 import SwiftUI
+
+struct ForgetCopy: Equatable {
+    let title: String
+    let impact: String
+    let revocation = "如需撤销调试授权，请在手机的「开发者选项」中操作。"
+
+    init(target: BridgeCore.Binding?, active: BridgeCore.Binding?, fallback: BridgeCore.Binding?,
+         displayName: (BridgeCore.Binding) -> String = { $0.label }) {
+        guard let target else {
+            title = "忘记设备记录？"
+            impact = "将清除此设备的连接记录和同步偏好，返回首次绑定页。"
+            return
+        }
+        title = "忘记 \(displayName(target))？"
+        if let active, active.deviceID != target.deviceID {
+            let activeName = displayName(active)
+            if active.autoSync {
+                impact = "将移除此设备的绑定记录，不会中断当前 \(activeName) 的同步。"
+            } else {
+                impact = "将移除此设备的绑定记录，\(activeName) 的同步仍会保持关闭。"
+            }
+        } else if let fallback {
+            impact = "将清除此设备的连接记录并切换到 \(displayName(fallback))，保持其原有同步开关状态。"
+        } else {
+            impact = "将清除此设备的连接记录和同步偏好，返回首次绑定页。"
+        }
+    }
+}
 
 extension ConnectionView {
     var settings: some View {
         VStack(alignment: .leading, spacing: 0) {
-            if let device = coordinator.binding {
-                HStack(spacing: 8) {
-                    Image(systemName: "iphone").accessibilityHidden(true)
-                    Text(device.label).font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer()
-                    if let hint = MenuModel.identifierHint(device.deviceID) {
-                        Text(hint).font(.system(size: 12)).foregroundStyle(Color.detail).fixedSize()
-                    }
+            if !coordinator.bindings.isEmpty {
+                Text("已绑定设备")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(Color.detail)
+                    .padding(.top, 4)
+                    .padding(.bottom, 4)
+                ForEach(coordinator.bindings) { device in
+                    boundDeviceRow(device)
+                    PanelRule()
                 }
-                .padding(.vertical, 12)
+                Button { model.beginAddingDevice() } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 12, weight: .semibold))
+                            .accessibilityHidden(true)
+                        Text("绑定新设备…")
+                            .font(.system(size: 13, weight: .medium))
+                    }
+                    .foregroundStyle(Color.action)
+                    .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
                 PanelRule()
-                detailRow("当前状态", value: model.statusTitle)
+            }
+            if let device = coordinator.binding {
+                statusRow("当前状态", value: model.statusTitle)
                 PanelRule()
                 detailRow("同步方向", value: "Mac → " + device.label)
                 connectionModeControl
@@ -26,16 +68,91 @@ extension ConnectionView {
             PanelRule()
             settingsLink("adb 路径", symbol: "terminal", page: .adb)
             PanelRule()
-            if coordinator.binding != nil {
-                Button { model.open(.forget) } label: {
-                    Text("忘记这台设备…").foregroundStyle(Color.failure)
-                }
-                .frame(minHeight: 43)
-                PanelRule()
-            }
-            Button("退出 DropBridge") { NSApp.terminate(nil) }.frame(minHeight: 43)
+            Button("退出 DropBridge") { NSApp.terminate(nil) }.frame(minHeight: 40)
         }
         .padding(.horizontal, 18).padding(.bottom, 12)
+    }
+
+    private func boundDeviceRow(_ device: BridgeCore.Binding) -> some View {
+        let isActive = device.deviceID == coordinator.activeDeviceID && !coordinator.addingDevice
+        let hint = MenuModel.identifierHint(device.deviceID)
+        let status = model.deviceRowStatus(for: device)
+        let subtitle = [status, hint].compactMap { $0 }.joined(separator: " · ")
+        return HStack(spacing: 8) {
+            Button {
+                model.switchDevice(to: device.deviceID)
+            } label: {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(Color.action)
+                        .opacity(isActive ? 1 : 0)
+                        .frame(width: 14)
+                        .accessibilityHidden(true)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(device.label)
+                            .font(.system(size: 13.5, weight: .semibold))
+                            .foregroundStyle(Color.ink)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                            .help(device.label)
+                        Text(subtitle)
+                            .font(.system(size: 11.5))
+                            .monospacedDigit()
+                            .foregroundStyle(Color.detail)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 4)
+                }
+                .frame(maxWidth: .infinity, minHeight: 53, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isActive ? "\(device.label)，当前设备，\(subtitle)" : "切换到 \(device.label)，\(subtitle)")
+            .accessibilityAddTraits(isActive ? .isSelected : [])
+
+            forgetButton(for: device, hint: hint)
+        }
+    }
+
+    func forgetButtonLabel() -> some View {
+        Text("忘记…")
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(Color.detail)
+            .frame(minWidth: 44, minHeight: 32, alignment: .trailing)
+            .contentShape(Rectangle())
+    }
+
+    private func forgetButton(for device: BridgeCore.Binding, hint: String?) -> some View {
+        Button {
+            model.openForget(deviceID: device.deviceID)
+        } label: {
+            forgetButtonLabel()
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("忘记 \(device.label)" + (hint.map { "，\($0)" } ?? ""))
+    }
+
+    private func statusRow(_ label: String, value: String) -> some View {
+        let dotColor: Color = switch coordinator.state {
+        case .ready: .connectionDot
+        case .disabled: .secondaryIcon
+        case .connecting: .action
+        default: .caution
+        }
+        return HStack(spacing: 8) {
+            Text(label).fixedSize()
+            Spacer()
+            HStack(spacing: 5) {
+                Circle().fill(dotColor).frame(width: 6.5, height: 6.5).accessibilityHidden(true)
+                Text(value).foregroundStyle(Color.detail).multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .padding(.vertical, 6)
+        .frame(minHeight: 40)
+        .accessibilityElement(children: .combine)
     }
 
     private func detailRow(_ label: String, value: String) -> some View {
@@ -46,7 +163,7 @@ extension ConnectionView {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(.vertical, 6)
-        .frame(minHeight: 43)
+        .frame(minHeight: 40)
         .accessibilityElement(children: .combine)
     }
 
@@ -79,9 +196,14 @@ struct ForgetConfirmation: View {
     @FocusState private var cancelFocused: Bool
 
     var body: some View {
-        PanelBody {
-            Heading("忘记" + (model.coordinator.binding.map { " " + $0.label } ?? "设备记录") + "？")
-            Explanation("将清除连接记录和同步偏好。下次需要重新选择设备。USB 和无线调试授权需在手机的「开发者选项」中单独撤销。")
+        let target = model.forgetTarget
+        let fallback = target.flatMap { model.coordinator.nextDeviceAfterForgetting($0.deviceID) }
+        let copy = ForgetCopy(target: target, active: model.coordinator.binding, fallback: fallback,
+                              displayName: model.displayName(for:))
+        return PanelBody {
+            Heading(copy.title)
+            Explanation(copy.impact)
+            Explanation(copy.revocation)
             Button("忘记设备", role: .destructive, action: model.forget)
                 .buttonStyle(PanelButton(.destructive)).padding(.top, 5)
             Button("取消", action: model.back)
