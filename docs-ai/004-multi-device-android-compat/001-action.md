@@ -9,7 +9,8 @@
 | 2026-12-27 | 实现并独立强审合入 `S1`：放开 Android 10+ 真机校验、适配 API 29 `ShellContext`、过滤型号控制符与桩单测 | `84e33ba` / `ab5f694` / `dc7256f` |
 | 2026-12-27 | 实现并经 2 轮独立强审合入 `S2`：多设备单活 `Coordinator`、重绑通道合规校验与确定性测试屏障 | `5144518` / `3822a19` / `e0ed805` |
 | 2026-12-27 | 实现并经 2 轮独立审阅合入 `S3`：菜单栏多设备下拉、USB 快捷提示条、Android 10 仅 USB 锁定与设置页管理 | `c8c0e58` / `480b9b1` / `c60967d` |
-| 2026-12-27 | 完成阶段 4 完整打包与独立黑盒 QA：`TC1`/`TC2`/`TC3`/`TC5` 通过，`TC4` 因 Redmi 8A 未接 USB 阻塞 | 本地交付（未 push） |
+| 2026-12-27 | 完成阶段 4 完整打包与独立黑盒 QA：`TC1`/`TC2`/`TC3`/`TC5` 通过，`TC4` 因 Redmi 8A 暂未接入阻塞 | `530456e` |
+| 2026-12-27 | 接入真机 Redmi 8A 完成独立黑盒 `TC4` 全链路复测通过（5/5 验收全绿），状态更新为 `已实现` | 本地交付（未 push） |
 
 ## 落地结果与现状（截至 2026-12-27）
 
@@ -25,7 +26,7 @@
 - **`TC2`（通过 · `QA-Q1 Codex gpt-6.1-terra`）**：`bash macos/scripts/package.sh` 与 `codesign --verify --deep --strict --verbose=2 output/macos/DropBridge.app` 退出码 `0`，包内 `ClipboardAgent.jar` 摘要匹配。
 - **`TC3`（通过 · `QA-Q2 Codex gpt-6.1-terra`，Attempt 2）**：基于实机打包应用完成深/浅色 324 pt 渲染、三设备下拉与重名尾号区分、Android 10 `仅 USB` 锁定（菜单及设置分段控件）与忘记非当前设备验证，并留存裁剪截图与 `recording.mp4`。
 - **`TC5`（通过 · `QA-Q2 Codex gpt-6.1-terra`，Attempt 2）**：在实机 USB `Pixel 6`（`19021FDF6000FX`）在线且 `Redmi 8A` 为当前设备时，验证不静默切换、点击「切换」即时连上 Pixel 6 且界面保持 `等待复制新文本`、忘记当前 Pixel 6 后自动回退 `Redmi 8A`（维持 `同步已关闭`）并立即刷新显示 `发现新 USB 设备 Pixel 6` + `绑定…`，留存裁剪截图与 `recording.mp4`。
-- **`TC4`（阻塞 · 环境）**：验收期间 `adb devices -l` 仅检测到 `Pixel 6`（`19021FDF6000FX`），未检测到目标真机 `Redmi 8A`（`21e728130807`），待插回真机后复测。
+- **`TC4`（通过 · `QA-TC4 Codex gpt-6.1-terra`，Attempt 2）**：接入物理真机 **Xiaomi Redmi 8A**（`21e728130807`，Android 10 / API 29 / MIUI 12.5，已解锁），在保留原 `Pixel 6` 绑定下完成实机全链路验证：`发现新 USB 设备 Redmi 8A` + `绑定…` → `允许发到 Redmi 8A 吗？`（显示 `USB · 已验证设备`、`尾号 0807`、`此设备为 Android 10，将通过 USB 调试同步。` 与 Pixel 6 返回恢复提示）→ 点返回无损恢复 Pixel 6 并重现横幅 → 再次绑定确认开启 → `Redmi 8A` 显示 `USB 已连接` / `仅 USB` → Mac 复制中文多行文本后显示绿色对勾 `已同步到手机 · 19:18`（不显示正文，由 `ClipboardAgent` 读回标签与内容校验确认）；实测 `device.json` 为 v2 格式同时包含 `Pixel 6` 与 `Redmi 8A`（`supportsWireless: false, mode: usb, autoSync: true`）。留存 5 张裁剪实拍截图与配置核验记录。
 
 ## 与原计划的偏差
 
@@ -35,5 +36,4 @@
 
 ## 遗留问题
 
-- **`TC4` 待补验**：物理真机 **Xiaomi Redmi 8A**（Android 10 / MIUI 12.5，`21e728130807`）当前未接入 USB；MIUI 12.5 下 `ClipboardManager.setPrimaryClip` + `readIfLabeled` 的实机剪贴板往返写入尚未实测（前置只读 Spike 已验证初始化、`unlocked()` 与 `READ_CLIPBOARD_IN_BACKGROUND` 权限）。插回真机后即可执行 `TC4` 复测并将 `000-plan.md` 标记为 `已实现`。
 - **细节核验限制**：`TC3` 中忘记页「取消」默认焦点与 `TC5` 手机侧未补发旧文本已由单元测试与 UI 状态覆证，未在桌面端做实时键盘 Return 触发和手机侧剪贴板直接读取验证；`macos/Sources/DropBridgeMac/DevicePanel.swift` 使用了 `NSMenuItem` 副标题样式，在 macOS 14.0–14.3 上的视觉呈现未实机核验（当前测试机为新版 macOS）。

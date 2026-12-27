@@ -2,9 +2,9 @@
 
 | | |
 | --- | --- |
-| **状态** | 已批准（2026-12-27，含本地 commit 授权；已本地交付，TC4 待真机 Redmi 8A 复测） |
+| **状态** | 已实现（2026-12-27） |
 | **锚定日期** | 2026-12-27 |
-| **主要 PR / Commit** | `feat/multi-device-android-compat`：`42aa336`..`c60967d`（本地未 push） |
+| **主要 PR / Commit** | `feat/multi-device-android-compat`：`42aa336`..`530456e`（本地未 push） |
 | **关联文档** | [001-android-clipboard](../001-android-clipboard/000-plan.md)、[003-mac-device-panel](../003-mac-device-panel/000-plan.md)、[DESIGN.md](../../DESIGN.md) |
 
 ## 背景
