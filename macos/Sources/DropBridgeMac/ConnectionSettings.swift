@@ -6,21 +6,23 @@ struct ForgetCopy: Equatable {
     let impact: String
     let revocation = "如需撤销调试授权，请在手机的「开发者选项」中操作。"
 
-    init(target: BridgeCore.Binding?, active: BridgeCore.Binding?, fallback: BridgeCore.Binding?) {
+    init(target: BridgeCore.Binding?, active: BridgeCore.Binding?, fallback: BridgeCore.Binding?,
+         displayName: (BridgeCore.Binding) -> String = { $0.label }) {
         guard let target else {
             title = "忘记设备记录？"
             impact = "将清除此设备的连接记录和同步偏好，返回首次绑定页。"
             return
         }
-        title = "忘记 \(target.label)？"
+        title = "忘记 \(displayName(target))？"
         if let active, active.deviceID != target.deviceID {
+            let activeName = displayName(active)
             if active.autoSync {
-                impact = "将移除此设备的绑定记录，不会中断当前 \(active.label) 的同步。"
+                impact = "将移除此设备的绑定记录，不会中断当前 \(activeName) 的同步。"
             } else {
-                impact = "将移除此设备的绑定记录，\(active.label) 的同步仍会保持关闭。"
+                impact = "将移除此设备的绑定记录，\(activeName) 的同步仍会保持关闭。"
             }
         } else if let fallback {
-            impact = "将清除此设备的连接记录并切换到 \(fallback.label)，保持其原有同步开关状态。"
+            impact = "将清除此设备的连接记录并切换到 \(displayName(fallback))，保持其原有同步开关状态。"
         } else {
             impact = "将清除此设备的连接记录和同步偏好，返回首次绑定页。"
         }
@@ -110,16 +112,26 @@ extension ConnectionView {
             .accessibilityLabel(isActive ? "\(device.label)，当前设备，\(subtitle)" : "切换到 \(device.label)，\(subtitle)")
             .accessibilityAddTraits(isActive ? .isSelected : [])
 
-            Button("忘记…") {
-                model.openForget(deviceID: device.deviceID)
-            }
-            .buttonStyle(.plain)
+            forgetButton(for: device, hint: hint)
+        }
+    }
+
+    func forgetButtonLabel() -> some View {
+        Text("忘记…")
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(Color.detail)
-            .frame(minWidth: 44, minHeight: 32)
+            .frame(minWidth: 44, minHeight: 32, alignment: .trailing)
             .contentShape(Rectangle())
-            .accessibilityLabel("忘记 \(device.label)" + (hint.map { "，\($0)" } ?? ""))
+    }
+
+    private func forgetButton(for device: BridgeCore.Binding, hint: String?) -> some View {
+        Button {
+            model.openForget(deviceID: device.deviceID)
+        } label: {
+            forgetButtonLabel()
         }
+        .buttonStyle(.plain)
+        .accessibilityLabel("忘记 \(device.label)" + (hint.map { "，\($0)" } ?? ""))
     }
 
     private func statusRow(_ label: String, value: String) -> some View {
@@ -186,7 +198,8 @@ struct ForgetConfirmation: View {
     var body: some View {
         let target = model.forgetTarget
         let fallback = target.flatMap { model.coordinator.nextDeviceAfterForgetting($0.deviceID) }
-        let copy = ForgetCopy(target: target, active: model.coordinator.binding, fallback: fallback)
+        let copy = ForgetCopy(target: target, active: model.coordinator.binding, fallback: fallback,
+                              displayName: model.displayName(for:))
         return PanelBody {
             Heading(copy.title)
             Explanation(copy.impact)

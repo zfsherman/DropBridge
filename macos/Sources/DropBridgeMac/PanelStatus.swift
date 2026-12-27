@@ -34,6 +34,7 @@ extension MenuModel {
         case .searching:
             if channel == .usb {
                 if coordinator.usbProblem != nil { return "USB 检测失败" }
+                if usbDiscovery == .mismatch { return "等待 USB 连接" }
                 return usbDiscovery.title
             }
             return prefix + "正在查找手机"
@@ -57,7 +58,10 @@ extension MenuModel {
     }
 
     var menuBarTitle: String {
-        "DropBridge，" + statusTitle
+        if coordinator.addingDevice {
+            return "DropBridge，正在绑定新设备" + (quickShare.ready ? "，快速分享已开启" : "")
+        }
+        return "DropBridge，" + statusTitle
             + (coordinator.binding != nil ? "，连接方式为" + coordinator.connectionMode.title : "")
             + (quickShare.ready ? "，快速分享已开启" : "")
     }
@@ -83,7 +87,7 @@ struct Recovery {
         case .authorization where channel == .usb:
             (USBDiscovery.unauthorized.title, USBDiscovery.unauthorized.detail, "lock")
         case .identity where channel == .usb:
-            ("USB 设备不匹配", "请核对设备或重新连接，如需绑定新设备请使用首页设备菜单或提示按钮。", "iphone.slash")
+            ("USB 设备不匹配", "请核对设备序列号并重新连接目标手机。如需切换或绑定其他设备，请返回后操作。", "iphone.slash")
         case .notFound where channel == .usb, .network where channel == .usb, .timeout where channel == .usb:
             ("USB 连接中断", "请使用支持数据传输的线缆重新连接手机，解锁并打开「USB 调试」。", "cable.connector")
         case .permission:
@@ -91,7 +95,7 @@ struct Recovery {
         case .authorization:
             ("需要调试授权", "请在手机上打开「无线调试」，使用配对码授权这台 Mac。", "lock")
         case .identity:
-            ("接收设备不匹配", "请核对设备或重新连接，如需绑定新设备请使用首页设备菜单或提示按钮。", "person.crop.circle.badge.exclamationmark")
+            ("接收设备不匹配", "请核对设备序列号并重新连接目标手机。如需切换或绑定其他设备，请返回后操作。", "person.crop.circle.badge.exclamationmark")
         case .invalidAddress:
             ("地址不可用", "请使用同一局域网内的 IPv4 地址和端口。连接端口和配对端口各不相同。", "wifi.exclamationmark")
         case .pairing:

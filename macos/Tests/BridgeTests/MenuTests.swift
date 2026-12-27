@@ -332,6 +332,20 @@ struct MenuTests {
         await model.coordinator.quit()
     }
 
+    @Test func tappingActiveReadyDeviceIsATrueNoOp() async throws {
+        let pixel = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel])
+        let model = menu()
+        try await until { model.coordinator.state == .ready }
+        let connectsBefore = await link.lifecycle.filter { $0 == "connect" }.count
+        let closesBefore = await link.lifecycle.filter { $0 == "close" }.count
+        model.switchDevice(to: pixel.deviceID)
+        #expect(model.coordinator.state == .ready)
+        #expect(await link.lifecycle.filter { $0 == "connect" }.count == connectsBefore)
+        #expect(await link.lifecycle.filter { $0 == "close" }.count == closesBefore)
+        await model.coordinator.quit()
+    }
+
     @Test func addingDeviceFromAndroid10AllowsWirelessAndBackRestoresLosslessly() async throws {
         let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: true,
                             mode: .usb, supportsWireless: false)
@@ -344,6 +358,8 @@ struct MenuTests {
         #expect(model.coordinator.addingDevice)
         #expect(!model.showsDevicePanel)
         #expect(model.showWirelessOptions)
+        #expect(model.menuBarTitle.contains("正在绑定新设备"))
+        #expect(!model.menuBarTitle.contains("未绑定手机"))
         model.back()
         #expect(!model.coordinator.addingDevice)
         #expect(model.coordinator.activeDeviceID == redmi.deviceID)
@@ -358,6 +374,45 @@ struct MenuTests {
         #expect(!model.coordinator.addingDevice)
         #expect(model.coordinator.activeDeviceID == redmi.deviceID)
         await model.coordinator.quit()
+    }
+
+    @Test func cancelConnectionClearsPairingFlagAndRestoresActiveDevice() async throws {
+        let pixel = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel])
+        let model = menu()
+        try await until { model.coordinator.state == .ready }
+        model.beginAddingDevice(via: .wifi)
+        model.open(.pair)
+        model.pairingAddress = "192.168.1.7:37000"
+        model.code = "000123"
+        model.submitPairing()
+        #expect(model.pairing)
+        model.cancelConnection()
+        #expect(!model.pairing)
+        #expect(!model.coordinator.addingDevice)
+        #expect(model.coordinator.activeDeviceID == pixel.deviceID)
+        await model.coordinator.quit()
+    }
+
+    @Test func duplicateModelsDisambiguatedInForgetAndConsentCopy() {
+        let pixelA = Binding(deviceID: "serial4C19", label: "Pixel 6", autoSync: true)
+        let pixelB = Binding(deviceID: "serial8F2A", label: "Pixel 6", autoSync: false)
+        store.savedSet = BindingSet(activeDeviceID: pixelA.deviceID, devices: [pixelA, pixelB])
+        let model = menu()
+
+        let nonActive = ForgetCopy(target: pixelB, active: pixelA, fallback: nil,
+                                   displayName: model.displayName(for:))
+        #expect(nonActive.title == "忘记 Pixel 6 · 尾号 8F2A？")
+        #expect(nonActive.impact == "将移除此设备的绑定记录，不会中断当前 Pixel 6 · 尾号 4C19 的同步。")
+
+        let activeFallback = ForgetCopy(target: pixelA, active: pixelA, fallback: pixelB,
+                                        displayName: model.displayName(for:))
+        #expect(activeFallback.title == "忘记 Pixel 6 · 尾号 4C19？")
+        #expect(activeFallback.impact == "将清除此设备的连接记录并切换到 Pixel 6 · 尾号 8F2A，保持其原有同步开关状态。")
+
+        let consent = ConsentCopy(proposed: nil, addingDevice: true, original: pixelA,
+                                  displayName: model.displayName(for:))
+        #expect(consent.returnNote == "Pixel 6 · 尾号 4C19 的同步已暂停，返回后恢复。")
     }
 
     @Test func forgetConfirmationCopyCoversAllThreeCasesAndRoutesCorrectly() async throws {
@@ -431,9 +486,11 @@ struct MenuTests {
         #expect(!incompatible.explanation.contains("Pixel 6"))
         #expect(!incompatible.explanation.contains("Android 17"))
         let identity = Recovery(.identity, clipboardDenied: false, channel: .wifi)
-        #expect(identity.explanation.contains("设备菜单"))
+        #expect(identity.explanation.contains("返回后操作"))
+        #expect(!identity.explanation.contains("首页设备菜单"))
         let usbIdentity = Recovery(.identity, clipboardDenied: false, channel: .usb)
-        #expect(usbIdentity.explanation.contains("设备菜单"))
+        #expect(usbIdentity.explanation.contains("返回后操作"))
+        #expect(!usbIdentity.explanation.contains("首页设备菜单"))
     }
 }
 

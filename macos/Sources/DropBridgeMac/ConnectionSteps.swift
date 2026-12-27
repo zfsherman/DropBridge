@@ -5,16 +5,18 @@ struct ConsentCopy: Equatable {
     let channelNote: String
     let returnNote: String?
 
-    init(proposed: BridgeCore.Binding?, addingDevice: Bool, original: BridgeCore.Binding?) {
+    init(proposed: BridgeCore.Binding?, addingDevice: Bool, original: BridgeCore.Binding?,
+         displayName: (BridgeCore.Binding) -> String = { $0.label }) {
         if proposed?.supportsWireless == false {
             channelNote = "此设备为 Android 10，将通过 USB 调试同步。"
         } else {
             channelNote = "默认优先使用 USB，拔线后会尝试通过 Wi-Fi 连接同一台手机。可在连接设置中更改。"
         }
         if addingDevice, let original {
+            let originalName = displayName(original)
             returnNote = original.autoSync
-                ? "\(original.label) 的同步已暂停，返回后恢复。"
-                : "返回后，\(original.label) 的同步仍会保持关闭。"
+                ? "\(originalName) 的同步已暂停，返回后恢复。"
+                : "返回后，\(originalName) 的同步仍会保持关闭。"
         } else {
             returnNote = nil
         }
@@ -54,9 +56,10 @@ extension ConnectionView {
     }
 
     private func returnHint(original: BridgeCore.Binding) -> some View {
+        let originalName = model.displayName(for: original)
         let note = original.autoSync
-            ? "\(original.label) 的同步已暂停，返回后恢复。"
-            : "返回后，\(original.label) 的同步仍会保持关闭。"
+            ? "\(originalName) 的同步已暂停，返回后恢复。"
+            : "返回后，\(originalName) 的同步仍会保持关闭。"
         return VStack(alignment: .leading, spacing: 8) {
             PanelRule()
             Label(note, systemImage: "arrow.uturn.backward")
@@ -101,7 +104,7 @@ extension ConnectionView {
             DeviceRoute(name: name, mode: .busy, channel: coordinator.channel).padding(.bottom, 8)
             Heading(title)
             Explanation(usb ? "请保持数据线连接，并在手机上允许 USB 调试。" : "请将手机与 Mac 连到同一可信 Wi-Fi，解锁手机并打开「无线调试」。")
-            Button("取消", action: coordinator.cancel)
+            Button("取消", action: model.cancelConnection)
                 .buttonStyle(PanelButton(.secondary)).padding(.top, 5)
             if model.showWirelessOptions && coordinator.state == .searching { addressOptions }
         }
@@ -110,7 +113,8 @@ extension ConnectionView {
     var consent: some View {
         let copy = ConsentCopy(proposed: coordinator.proposed,
                                addingDevice: coordinator.addingDevice,
-                               original: coordinator.binding)
+                               original: coordinator.binding,
+                               displayName: model.displayName(for:))
         return PanelBody {
             PanelSymbol("checkmark.shield")
             Heading("允许发到 " + name + " 吗？")
@@ -159,7 +163,7 @@ extension ConnectionView {
             VStack(spacing: 7) {
                 recoveryActions(problem)
                 if coordinator.addingDevice {
-                    Button("取消绑定", action: coordinator.cancel).buttonStyle(PanelButton(.secondary))
+                    Button("取消绑定", action: model.cancelConnection).buttonStyle(PanelButton(.secondary))
                 } else if coordinator.binding != nil {
                     Button("关闭自动同步") { model.setAutoSync(false) }.buttonStyle(PanelButton(.secondary))
                 }

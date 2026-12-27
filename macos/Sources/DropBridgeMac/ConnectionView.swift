@@ -43,6 +43,14 @@ struct ConnectionView: View {
             }
         }
         .onDisappear { visible = false }
+        .onChange(of: coordinator.state) { _, newState in
+            switch newState {
+            case .ready, .locked, .disabled, .interrupted:
+                model.refreshUSBIfOpen()
+            default:
+                break
+            }
+        }
         .onExitCommand(perform: backTitle == nil ? close : nil)
     }
 

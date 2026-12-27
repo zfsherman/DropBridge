@@ -22,7 +22,7 @@ import Observation
     private(set) var validationError: String?
     private(set) var pairing = false
     private(set) var forgetTargetID: String?
-    private var panelOpen = false
+    private(set) var panelOpen = false
 
     init(coordinator: Coordinator, defaults: UserDefaults = .standard) {
         self.coordinator = coordinator
@@ -37,6 +37,11 @@ import Observation
     func panelDidClose() {
         panelOpen = false
         clearSensitiveInput()
+    }
+
+    func refreshUSBIfOpen() {
+        guard panelOpen, !coordinator.addingDevice, coordinator.binding != nil else { return }
+        coordinator.refreshUSBDevices()
     }
 
     var forgetTarget: BridgeCore.Binding? {
@@ -63,8 +68,18 @@ import Observation
         if !path.isEmpty {
             path.removeLast()
         } else if coordinator.binding == nil || coordinator.addingDevice {
+            pairing = false
+            let wasAdding = coordinator.addingDevice
             coordinator.cancel()
+            if wasAdding { refreshUSBIfOpen() }
         }
+    }
+
+    func cancelConnection() {
+        pairing = false
+        let wasAdding = coordinator.addingDevice
+        coordinator.cancel()
+        if wasAdding { refreshUSBIfOpen() }
     }
 
     func clearSensitiveInput() {
@@ -111,7 +126,7 @@ import Observation
         let resetToHome = coordinator.addingDevice
         coordinator.switchDevice(to: deviceID)
         if resetToHome || coordinator.binding == nil { home() }
-        else if panelOpen { coordinator.refreshUSBDevices() }
+        refreshUSBIfOpen()
     }
 
     func beginAddingDevice(via channel: SyncChannel? = nil) {
@@ -140,7 +155,7 @@ import Observation
         pairing = false
         coordinator.setConnectionMode(mode)
         if coordinator.binding == nil { home() }
-        else if mode == .wifi && panelOpen { coordinator.refreshUSBDevices() }
+        else if mode == .wifi { refreshUSBIfOpen() }
     }
 
     func choose(_ endpoint: Endpoint) {
@@ -177,13 +192,14 @@ import Observation
         connectionAddress = ""
         pairingAddress = ""
         coordinator.confirm(autoSync: autoSync)
+        if !autoSync { refreshUSBIfOpen() }
     }
 
     func setAutoSync(_ enabled: Bool) {
         pairing = false
         coordinator.setAutoSync(enabled)
         if coordinator.binding == nil { home() }
-        else if !enabled && panelOpen { coordinator.refreshUSBDevices() }
+        else if !enabled { refreshUSBIfOpen() }
     }
 
     func forget() {
@@ -206,7 +222,7 @@ import Observation
         } else if !path.isEmpty {
             path.removeLast()
         }
-        if panelOpen { coordinator.refreshUSBDevices() }
+        refreshUSBIfOpen()
     }
 
     func hasDuplicateLabel(_ device: BridgeCore.Binding) -> Bool {

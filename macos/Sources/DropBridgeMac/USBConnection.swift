@@ -84,18 +84,19 @@ struct DeviceBanner: Equatable {
     }
 }
 
-private func usbPriority(_ state: USBDevice.State) -> Int {
-    switch state {
-    case .authorized: 0
-    case .unauthorized: 1
-    case .offline: 2
-    }
-}
-
 extension MenuModel {
+    var unboundUSBDevices: [USBDevice] {
+        coordinator.usbDevices.filter { usb in
+            !coordinator.bindings.contains { $0.deviceID == usb.serial }
+        }
+    }
+
     var usbDiscovery: USBDiscovery {
-        USBDiscovery(devices: coordinator.usbDevices,
-                     expectedID: coordinator.addingDevice ? nil : coordinator.binding?.deviceID)
+        if coordinator.addingDevice {
+            let candidates = unboundUSBDevices.isEmpty ? coordinator.usbDevices : unboundUSBDevices
+            return USBDiscovery(devices: candidates, expectedID: nil)
+        }
+        return USBDiscovery(devices: coordinator.usbDevices, expectedID: coordinator.binding?.deviceID)
     }
 
     var usbNotice: String? {
@@ -113,7 +114,7 @@ extension MenuModel {
         switch usbDiscovery {
         case .unauthorized: return "要切换到 USB，请解锁手机并允许这台 Mac 调试。"
         case .offline: return "USB 设备离线，请重新插拔数据线。"
-        case .mismatch: return "接入的 USB 设备与绑定记录不符，已忽略。"
+        case .mismatch: return "已接入其他 USB 设备，可在首页切换或绑定。"
         default: return nil
         }
     }
@@ -122,7 +123,10 @@ extension MenuModel {
         guard coordinator.binding != nil, !coordinator.addingDevice else { return nil }
 
         // Priority 1: active device USB issues or active device state in USB / automatic mode.
-        if coordinator.state == .searching, coordinator.channel == .usb, coordinator.connectionMode == .usb {
+        // For `.mismatch` in USB-only searching mode, fall through to Priority 2/3 so the user
+        // gets an actionable Switch / Bind banner instead of a dead-end notice.
+        if coordinator.state == .searching, coordinator.channel == .usb, coordinator.connectionMode == .usb,
+           usbDiscovery != .mismatch {
             return DeviceBanner(message: usbDiscovery.detail, symbol: "exclamationmark.circle",
                                 style: .caution, action: nil, deviceName: nil)
         }
@@ -156,52 +160,53 @@ extension MenuModel {
             }
         }
 
-        // Priority 2: another already-bound USB device attached.
-        let otherBound = coordinator.usbDevices
-            .compactMap { usb -> (USBDevice, BridgeCore.Binding)? in
-                guard usb.serial != coordinator.activeDeviceID,
-                      let bound = coordinator.bindings.first(where: { $0.deviceID == usb.serial }) else {
-                    return nil
-                }
-                return (usb, bound)
+        // Priority order (P2-5):
+        // (1) other bound .authorized -> 切换
+        // (2) unbound .authorized -> 绑定…
+        // (3) unbound .unauthorized -> 去绑定…
+        // (4) other bound .unauthorized
+        // (5) other bound .offline
+        // (6) unbound .offline
+        let otherBound = coordinator.usbDevices.compactMap { usb -> (USBDevice, BridgeCore.Binding)? in
+            guard usb.serial != coordinator.activeDeviceID,
+                  let bound = coordinator.bindings.first(where: { $0.deviceID == usb.serial }) else {
+                return nil
             }
-            .sorted { usbPriority($0.0.state) < usbPriority($1.0.state) }
-        if let (usb, bound) = otherBound.first {
-            let name = displayName(for: bound)
-            return switch usb.state {
-            case .authorized:
-                DeviceBanner(message: "已接入 \(name)", symbol: "cable.connector",
-                             style: .neutral, action: .switchDevice(bound.deviceID), deviceName: name)
-            case .unauthorized:
-                DeviceBanner(message: "已接入 \(name)，请在手机上允许 USB 调试",
-                             symbol: "exclamationmark.circle", style: .caution,
-                             action: nil, deviceName: name)
-            case .offline:
-                DeviceBanner(message: "\(name) USB 离线，请重新插拔数据线",
-                             symbol: "exclamationmark.circle", style: .caution,
-                             action: nil, deviceName: name)
-            }
+            return (usb, bound)
         }
+        let unbound = unboundUSBDevices
 
-        // Priority 3: an unbound USB device attached.
-        let unbound = coordinator.usbDevices
-            .filter { usb in !coordinator.bindings.contains { $0.deviceID == usb.serial } }
-            .sorted { usbPriority($0.state) < usbPriority($1.state) }
-        if let usb = unbound.first {
+        if let (_, bound) = otherBound.first(where: { $0.0.state == .authorized }) {
+            let name = displayName(for: bound)
+            return DeviceBanner(message: "已接入 \(name)", symbol: "cable.connector",
+                                style: .neutral, action: .switchDevice(bound.deviceID), deviceName: name)
+        }
+        if let usb = unbound.first(where: { $0.state == .authorized }) {
             let name = displayName(forUSB: usb)
-            return switch usb.state {
-            case .authorized:
-                DeviceBanner(message: "发现新 USB 设备 \(name)", symbol: "exclamationmark.circle",
-                             style: .caution, action: .bindUSB(usb), deviceName: name)
-            case .unauthorized:
-                DeviceBanner(message: "发现新 USB 设备，允许调试后可绑定",
-                             symbol: "exclamationmark.circle", style: .caution,
-                             action: .addUSB, deviceName: nil)
-            case .offline:
-                DeviceBanner(message: "发现离线 USB 设备，请重新插拔数据线",
-                             symbol: "exclamationmark.circle", style: .caution,
-                             action: nil, deviceName: nil)
-            }
+            return DeviceBanner(message: "发现新 USB 设备 \(name)", symbol: "exclamationmark.circle",
+                                style: .caution, action: .bindUSB(usb), deviceName: name)
+        }
+        if unbound.contains(where: { $0.state == .unauthorized }) {
+            return DeviceBanner(message: "发现新 USB 设备，允许调试后可绑定",
+                                symbol: "exclamationmark.circle", style: .caution,
+                                action: .addUSB, deviceName: nil)
+        }
+        if let (_, bound) = otherBound.first(where: { $0.0.state == .unauthorized }) {
+            let name = displayName(for: bound)
+            return DeviceBanner(message: "已接入 \(name)，请在手机上允许 USB 调试",
+                                symbol: "exclamationmark.circle", style: .caution,
+                                action: nil, deviceName: name)
+        }
+        if let (_, bound) = otherBound.first(where: { $0.0.state == .offline }) {
+            let name = displayName(for: bound)
+            return DeviceBanner(message: "\(name) USB 离线，请重新插拔数据线",
+                                symbol: "exclamationmark.circle", style: .caution,
+                                action: nil, deviceName: name)
+        }
+        if unbound.contains(where: { $0.state == .offline }) {
+            return DeviceBanner(message: "发现离线 USB 设备，请重新插拔数据线",
+                                symbol: "exclamationmark.circle", style: .caution,
+                                action: nil, deviceName: nil)
         }
 
         return nil
@@ -287,12 +292,35 @@ extension ConnectionView {
 
     var usbSearch: some View {
         let state = model.usbDiscovery
+        let unbound = coordinator.addingDevice ? model.unboundUSBDevices : []
+        let primaryDevices = (coordinator.addingDevice && !unbound.isEmpty) ? unbound : coordinator.usbDevices
+        let boundDevices = (coordinator.addingDevice && !unbound.isEmpty)
+            ? coordinator.usbDevices.filter { usb in coordinator.bindings.contains { $0.deviceID == usb.serial } }
+            : []
         return PanelBody {
             PanelSymbol(state == .unauthorized ? "lock" : state == .mismatch ? "iphone.slash" : "cable.connector")
             Heading(state.title)
             Explanation(state.detail)
-            ForEach(coordinator.usbDevices) { device in
+            ForEach(primaryDevices) { device in
                 usbDeviceRow(device)
+            }
+            if !boundDevices.isEmpty {
+                PanelRule()
+                ForEach(boundDevices) { device in
+                    HStack {
+                        Text(model.displayName(forUSB: device))
+                            .lineLimit(1)
+                            .foregroundStyle(Color.detail)
+                            .help(device.label)
+                        Spacer()
+                        Text("已绑定")
+                            .font(.system(size: 12))
+                            .foregroundStyle(Color.detail)
+                            .fixedSize()
+                    }
+                    .accessibilityElement(children: .combine)
+                    .padding(.vertical, 3)
+                }
             }
             if state != .choose {
                 Label("正在自动检测", systemImage: "arrow.triangle.2.circlepath")
