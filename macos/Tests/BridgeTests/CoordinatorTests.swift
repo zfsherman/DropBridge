@@ -357,4 +357,79 @@ struct CoordinatorTests {
         #expect(!FileManager.default.fileExists(atPath: file.path))
         #expect(try store.loadAll() == BindingSet())
     }
+
+    @Test func addingAppendsThenReconfirmingUpdatesInPlace() async throws {
+        let m = try await connected()
+        m.setConnectionMode(.wifi)
+        let first = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true, mode: .wifi)
+        await link.changeTarget()
+        m.beginAddingDevice(via: .wifi)
+        try await until { !m.candidates.isEmpty }
+        // The bound phone's announcement must not be picked automatically.
+        #expect(m.state == .searching)
+        m.choose(TestLink.endpoint)
+        try await until { m.state == .confirming }
+        #expect(store.savedSet.devices == [first])
+        m.confirm(autoSync: false)
+        let second = Binding(deviceID: "other", label: "Pixel 6", autoSync: false)
+        #expect(m.state == .disabled && !m.addingDevice)
+        #expect(m.bindings == [first, second] && m.activeDeviceID == "other")
+        #expect(store.savedSet == BindingSet(activeDeviceID: "other", devices: [first, second]))
+
+        m.setConnectionMode(.wifi)
+        m.beginAddingDevice()
+        m.choose(TestLink.endpoint)
+        try await until { m.state == .confirming }
+        #expect(m.proposed?.mode == .wifi)
+        source.copy("before consent")
+        m.confirm(autoSync: true)
+        #expect(m.state == .ready && m.bindings.count == 2)
+        #expect(m.binding == Binding(deviceID: "other", label: "Pixel 6", autoSync: true, mode: .wifi))
+        m.poll()
+        source.copy("fresh")
+        m.poll()
+        try await until { await link.writes == ["fresh"] }
+        await m.quit()
+    }
+
+    @Test func failedConfirmationSaveClosesTheNewSession() async throws {
+        let m = try await connected()
+        await link.changeTarget()
+        m.beginAddingDevice()
+        m.choose(TestLink.endpoint)
+        try await until { m.state == .confirming }
+        store.failSave = true
+        m.confirm(autoSync: true)
+        #expect(m.state == .blocked(.storage) && !m.addingDevice && m.bindings.isEmpty)
+        source.copy("private")
+        m.poll()
+        #expect(source.reads == 0)
+        // Clearing the record is the way out of a storage failure.
+        m.forget()
+        #expect(m.state == .unbound)
+        await m.quit()
+    }
+
+    @Test(arguments: [true, false]) func reconnectRefreshesMetadataOnly(saveFails: Bool) async throws {
+        let other = Binding(deviceID: "other", label: "Other", autoSync: false)
+        store.savedSet = BindingSet(activeDeviceID: "phone", devices: [
+            Binding(deviceID: "phone", label: "Old name", autoSync: true, mode: .wifi), other,
+        ])
+        store.failSave = saveFails
+        let m = model()
+        m.launch()
+        if saveFails {
+            try await until { m.state == .blocked(.storage) }
+            #expect(m.bindings.isEmpty)
+        } else {
+            try await until { m.state == .ready }
+            #expect(store.savedSet == BindingSet(activeDeviceID: "phone", devices: [
+                Binding(deviceID: "phone", label: "Pixel 6", autoSync: true, mode: .wifi), other,
+            ]))
+        }
+        source.copy("copy")
+        m.poll()
+        #expect(source.reads == (saveFails ? 0 : 1))
+        await m.quit()
+    }
 }
