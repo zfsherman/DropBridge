@@ -14,7 +14,10 @@ struct ConnectionView: View {
     @State private var visible = false
 
     var coordinator: Coordinator { model.coordinator }
-    var name: String { coordinator.binding?.label ?? coordinator.proposed?.label ?? "Pixel 6" }
+    var name: String {
+        if coordinator.addingDevice { return coordinator.proposed?.label ?? "Android 手机" }
+        return coordinator.binding?.label ?? coordinator.proposed?.label ?? "Android 手机"
+    }
 
     var body: some View {
         ScrollView {
@@ -78,8 +81,9 @@ struct ConnectionView: View {
     private var backTitle: String? {
         switch model.page {
         case .home:
-            guard coordinator.binding == nil else { return nil }
+            guard coordinator.binding == nil || coordinator.addingDevice else { return nil }
             switch coordinator.state {
+            case .unbound: return coordinator.addingDevice ? "绑定新设备" : nil
             case .searching:
                 if coordinator.channel == .usb { return "USB 调试" }
                 return coordinator.candidates.isEmpty ? "无线调试" : "选择设备"
@@ -139,7 +143,7 @@ struct ConnectionView: View {
         case .searching where coordinator.channel == .usb:
             if let problem = coordinator.usbProblem { recovery(problem) }
             else { usbSearch }
-        case .searching where coordinator.binding == nil && !coordinator.candidates.isEmpty: candidates
+        case .searching where (coordinator.binding == nil || coordinator.addingDevice) && !coordinator.candidates.isEmpty: candidates
         case .searching, .connecting: progress
         case .confirming: consent
         case .blocked(let problem): recovery(problem)

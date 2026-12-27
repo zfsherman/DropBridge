@@ -296,6 +296,145 @@ struct MenuTests {
         #expect(Activity(.sent(Date()), name: name, enabled: true).title == "已同步到 Pixel 6")
         #expect(Activity(.sent(Date()), name: name, enabled: false).title == "同步已关闭")
     }
+
+    @Test func duplicateModelsDisambiguateWithSerialSuffix() {
+        let pixelA = Binding(deviceID: "serial4C19", label: "Pixel 6", autoSync: true)
+        let pixelB = Binding(deviceID: "serial8F2A", label: "Pixel 6", autoSync: false)
+        let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: false,
+                            mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: pixelA.deviceID, devices: [pixelA, pixelB, redmi])
+        let model = menu()
+        #expect(model.hasDuplicateLabel(pixelA))
+        #expect(model.hasDuplicateLabel(pixelB))
+        #expect(!model.hasDuplicateLabel(redmi))
+        #expect(model.displayName(for: pixelA) == "Pixel 6 · 尾号 4C19")
+        #expect(model.displayName(for: pixelB) == "Pixel 6 · 尾号 8F2A")
+        #expect(model.displayName(for: redmi) == "Redmi 8A")
+    }
+
+    @Test func switchingDevicesStopsOldSessionAndRespectsTargetAutoSync() async throws {
+        let pixel = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true)
+        let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: false,
+                            mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmi])
+        let model = menu()
+        try await until { model.coordinator.state == .ready }
+        model.open(.settings)
+        model.switchDevice(to: redmi.deviceID)
+        #expect(model.coordinator.activeDeviceID == redmi.deviceID)
+        #expect(model.coordinator.state == .disabled)
+        #expect(model.page == .settings)
+        #expect(model.showWirelessOptions == false)
+        #expect(board.reads == 0)
+        // Tapping active device is a no-op and does not change state.
+        model.switchDevice(to: redmi.deviceID)
+        #expect(model.coordinator.state == .disabled)
+        await model.coordinator.quit()
+    }
+
+    @Test func addingDeviceFromAndroid10AllowsWirelessAndBackRestoresLosslessly() async throws {
+        let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: true,
+                            mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: redmi.deviceID, devices: [redmi])
+        let model = menu()
+        #expect(model.showsDevicePanel)
+        #expect(!model.showWirelessOptions)
+
+        model.beginAddingDevice()
+        #expect(model.coordinator.addingDevice)
+        #expect(!model.showsDevicePanel)
+        #expect(model.showWirelessOptions)
+        model.back()
+        #expect(!model.coordinator.addingDevice)
+        #expect(model.coordinator.activeDeviceID == redmi.deviceID)
+        #expect(model.showsDevicePanel)
+        #expect(!model.showWirelessOptions)
+
+        model.beginAddingDevice(via: .wifi)
+        #expect(model.coordinator.addingDevice)
+        #expect(model.showWirelessOptions)
+        try await until { !model.coordinator.candidates.isEmpty }
+        model.back()
+        #expect(!model.coordinator.addingDevice)
+        #expect(model.coordinator.activeDeviceID == redmi.deviceID)
+        await model.coordinator.quit()
+    }
+
+    @Test func forgetConfirmationCopyCoversAllThreeCasesAndRoutesCorrectly() async throws {
+        let pixel = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true)
+        let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: false,
+                            mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmi])
+        let model = menu()
+        try await until { model.coordinator.state == .ready }
+
+        // Non-active while active autoSync is on.
+        let nonActiveOn = ForgetCopy(target: redmi, active: pixel, fallback: nil)
+        #expect(nonActiveOn.title == "忘记 Redmi 8A？")
+        #expect(nonActiveOn.impact == "将移除此设备的绑定记录，不会中断当前 Pixel 6 的同步。")
+        #expect(nonActiveOn.revocation == "如需撤销调试授权，请在手机的「开发者选项」中操作。")
+
+        // Non-active while active autoSync is off.
+        var pixelOff = pixel
+        pixelOff.autoSync = false
+        let nonActiveOff = ForgetCopy(target: redmi, active: pixelOff, fallback: nil)
+        #expect(nonActiveOff.impact == "将移除此设备的绑定记录，Pixel 6 的同步仍会保持关闭。")
+
+        // Active with fallback.
+        let activeWithFallback = ForgetCopy(target: pixel, active: pixel, fallback: redmi)
+        #expect(activeWithFallback.title == "忘记 Pixel 6？")
+        #expect(activeWithFallback.impact == "将清除此设备的连接记录并切换到 Redmi 8A，保持其原有同步开关状态。")
+
+        // Last device.
+        let lastDevice = ForgetCopy(target: redmi, active: redmi, fallback: nil)
+        #expect(lastDevice.impact == "将清除此设备的连接记录和同步偏好，返回首次绑定页。")
+
+        // Actual forget of non-active returns to .settings and keeps active running.
+        model.open(.settings)
+        model.openForget(deviceID: redmi.deviceID)
+        #expect(model.forgetTarget?.deviceID == redmi.deviceID)
+        model.forget()
+        #expect(model.page == .settings)
+        #expect(model.coordinator.bindings.count == 1)
+        #expect(model.coordinator.activeDeviceID == pixel.deviceID)
+        #expect(model.coordinator.state == .ready)
+
+        // Forget last device returns to .home / .unbound.
+        model.openForget(deviceID: pixel.deviceID)
+        model.forget()
+        #expect(model.page == .home)
+        #expect(model.coordinator.state == .unbound)
+        #expect(model.coordinator.bindings.isEmpty)
+        await model.coordinator.quit()
+    }
+
+    @Test func forgetActiveWithFallbackSwitchesToRemainingDeviceOnHome() async throws {
+        let pixel = Binding(deviceID: "phone", label: "Pixel 6", autoSync: true)
+        let redmi = Binding(deviceID: "21e728130807", label: "Redmi 8A", autoSync: false,
+                            mode: .usb, supportsWireless: false)
+        store.savedSet = BindingSet(activeDeviceID: pixel.deviceID, devices: [pixel, redmi])
+        let model = menu()
+        try await until { model.coordinator.state == .ready }
+        model.open(.settings)
+        model.openForget(deviceID: pixel.deviceID)
+        model.forget()
+        #expect(model.page == .home)
+        #expect(model.coordinator.activeDeviceID == redmi.deviceID)
+        #expect(model.coordinator.state == .disabled)
+        #expect(board.reads == 0)
+        await model.coordinator.quit()
+    }
+
+    @Test func copyUpdatesRemoveHardcodedPixel6AndAndroid17() {
+        let incompatible = Recovery(.incompatible, clipboardDenied: false)
+        #expect(incompatible.explanation.contains("Android 10"))
+        #expect(!incompatible.explanation.contains("Pixel 6"))
+        #expect(!incompatible.explanation.contains("Android 17"))
+        let identity = Recovery(.identity, clipboardDenied: false, channel: .wifi)
+        #expect(identity.explanation.contains("设备菜单"))
+        let usbIdentity = Recovery(.identity, clipboardDenied: false, channel: .usb)
+        #expect(usbIdentity.explanation.contains("设备菜单"))
+    }
 }
 
 private actor RejectedPair: PhoneLink {

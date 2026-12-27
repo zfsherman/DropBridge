@@ -116,6 +116,7 @@ import SwiftUI
     }
 
     func popoverDidShow(_ notification: Notification) {
+        model.panelDidOpen()
         // A menu bar popover can be key while another app is already active.
         // In that case a click there won't cause another deactivation here.
         guard outsideClickMonitor == nil else { return }
@@ -243,7 +244,7 @@ import SwiftUI
             NSEvent.removeMonitor(outsideClickMonitor)
             self.outsideClickMonitor = nil
         }
-        model.clearSensitiveInput()
+        model.panelDidClose()
         if model.quickShare.transfer?.phase == .offer { refreshAlert() }
     }
 

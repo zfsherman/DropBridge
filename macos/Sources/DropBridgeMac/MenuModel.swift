@@ -21,24 +21,48 @@ import Observation
     var adbPath = ""
     private(set) var validationError: String?
     private(set) var pairing = false
+    private(set) var forgetTargetID: String?
+    private var panelOpen = false
 
     init(coordinator: Coordinator, defaults: UserDefaults = .standard) {
         self.coordinator = coordinator
         self.defaults = defaults
     }
 
+    func panelDidOpen() {
+        panelOpen = true
+        coordinator.refreshUSBDevices()
+    }
+
+    func panelDidClose() {
+        panelOpen = false
+        clearSensitiveInput()
+    }
+
+    var forgetTarget: BridgeCore.Binding? {
+        guard let id = forgetTargetID ?? coordinator.activeDeviceID else { return nil }
+        return coordinator.bindings.first { $0.deviceID == id }
+    }
+
     func open(_ page: Page) {
         validationError = nil
         if page == .adb { adbPath = defaults.string(forKey: "adbPath") ?? "" }
+        if page == .forget && forgetTargetID == nil { forgetTargetID = coordinator.activeDeviceID }
         path.append(page)
+    }
+
+    func openForget(deviceID: String? = nil) {
+        forgetTargetID = deviceID ?? coordinator.activeDeviceID
+        open(.forget)
     }
 
     func back() {
         code = ""
         validationError = nil
+        if page == .forget { forgetTargetID = nil }
         if !path.isEmpty {
             path.removeLast()
-        } else if coordinator.binding == nil {
+        } else if coordinator.binding == nil || coordinator.addingDevice {
             coordinator.cancel()
         }
     }
@@ -53,6 +77,7 @@ import Observation
         validationError = nil
         code = ""
         pairing = false
+        forgetTargetID = nil
     }
 
     func search() {
@@ -61,7 +86,9 @@ import Observation
     }
 
     var showWirelessOptions: Bool {
-        coordinator.channel != .usb && coordinator.connectionMode != .usb
+        if coordinator.addingDevice { return coordinator.channel != .usb }
+        guard coordinator.binding?.supportsWireless != false else { return false }
+        return coordinator.channel != .usb && coordinator.connectionMode != .usb
     }
 
     func searchUSB() {
@@ -75,6 +102,31 @@ import Observation
         coordinator.chooseUSB(device)
     }
 
+    func switchDevice(to deviceID: String) {
+        guard deviceID != coordinator.activeDeviceID || coordinator.addingDevice else { return }
+        code = ""
+        validationError = nil
+        pairing = false
+        forgetTargetID = nil
+        let resetToHome = coordinator.addingDevice
+        coordinator.switchDevice(to: deviceID)
+        if resetToHome || coordinator.binding == nil { home() }
+        else if panelOpen { coordinator.refreshUSBDevices() }
+    }
+
+    func beginAddingDevice(via channel: SyncChannel? = nil) {
+        home()
+        coordinator.beginAddingDevice(via: channel)
+    }
+
+    func beginBindingUSB(_ device: USBDevice) {
+        guard device.state == .authorized,
+              !coordinator.bindings.contains(where: { $0.deviceID == device.serial }),
+              coordinator.usbDevices.contains(device) else { return }
+        home()
+        coordinator.beginBindingUSB(device)
+    }
+
     func retryConnection() {
         home()
         if coordinator.binding != nil { coordinator.retry() }
@@ -83,10 +135,12 @@ import Observation
     }
 
     func setConnectionMode(_ mode: ConnectionMode) {
-        guard coordinator.binding != nil, coordinator.connectionMode != mode else { return }
+        guard coordinator.binding != nil, coordinator.connectionMode != mode,
+              coordinator.binding?.supportsWireless != false || mode == .usb else { return }
         pairing = false
         coordinator.setConnectionMode(mode)
         if coordinator.binding == nil { home() }
+        else if mode == .wifi && panelOpen { coordinator.refreshUSBDevices() }
     }
 
     func choose(_ endpoint: Endpoint) {
@@ -129,14 +183,89 @@ import Observation
         pairing = false
         coordinator.setAutoSync(enabled)
         if coordinator.binding == nil { home() }
+        else if !enabled && panelOpen { coordinator.refreshUSBDevices() }
     }
 
     func forget() {
         guard page == .forget else { return }
-        home()
+        let targetID = forgetTargetID ?? coordinator.activeDeviceID
+        forgetTargetID = nil
+        code = ""
+        validationError = nil
         connectionAddress = ""
         pairingAddress = ""
-        coordinator.forget()
+        guard let targetID else {
+            home()
+            coordinator.forget()
+            return
+        }
+        let forgettingActive = targetID == coordinator.activeDeviceID
+        coordinator.forget(deviceID: targetID)
+        if forgettingActive || coordinator.binding == nil {
+            home()
+        } else if !path.isEmpty {
+            path.removeLast()
+        }
+        if panelOpen { coordinator.refreshUSBDevices() }
+    }
+
+    func hasDuplicateLabel(_ device: BridgeCore.Binding) -> Bool {
+        coordinator.bindings.filter { $0.label == device.label }.count > 1
+    }
+
+    func displayName(for device: BridgeCore.Binding) -> String {
+        if hasDuplicateLabel(device), let hint = Self.identifierHint(device.deviceID) {
+            return "\(device.label) · \(hint)"
+        }
+        return device.label
+    }
+
+    func displayName(forUSB device: USBDevice) -> String {
+        if let bound = coordinator.bindings.first(where: { $0.deviceID == device.serial }) {
+            return displayName(for: bound)
+        }
+        let sameLabel = coordinator.usbDevices.filter { $0.label == device.label }.count > 1
+            || coordinator.bindings.contains { $0.label == device.label }
+        if sameLabel, let hint = Self.identifierHint(device.serial) {
+            return "\(device.label) · \(hint)"
+        }
+        return device.label
+    }
+
+    func deviceRowStatus(for device: BridgeCore.Binding) -> String {
+        if device.deviceID == coordinator.activeDeviceID && !coordinator.addingDevice {
+            return deviceStatus
+        }
+        if let usb = coordinator.usbDevices.first(where: { $0.serial == device.deviceID }) {
+            return switch usb.state {
+            case .authorized: "USB 已接入"
+            case .unauthorized: "USB 待授权"
+            case .offline: "USB 离线"
+            }
+        }
+        return device.autoSync ? "未连接" : "同步已关闭"
+    }
+
+    func deviceMenuAnnotation(for device: BridgeCore.Binding) -> String? {
+        if device.deviceID == coordinator.activeDeviceID && !coordinator.addingDevice {
+            let detail = switch coordinator.state {
+            case .ready, .locked, .connecting, .searching, .interrupted:
+                coordinator.channel?.title ?? "已连接"
+            case .disabled:
+                "同步已关闭"
+            default:
+                statusTitle
+            }
+            return "当前 · \(detail)"
+        }
+        if let usb = coordinator.usbDevices.first(where: { $0.serial == device.deviceID }) {
+            return switch usb.state {
+            case .authorized: "USB 已接入"
+            case .unauthorized: "USB 待授权"
+            case .offline: "USB 离线"
+            }
+        }
+        return device.autoSync ? nil : "同步已关闭"
     }
 
     func finishADBSelection(_ file: URL?) {

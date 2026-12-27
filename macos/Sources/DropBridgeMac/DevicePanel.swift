@@ -2,10 +2,10 @@ import BridgeCore
 import SwiftUI
 
 extension MenuModel {
-    /// Keep the same controls in place through reconnection. Onboarding and
-    /// problems that require a decision still have a dedicated recovery page.
+    /// Keep the same controls in place through reconnection. Onboarding, adding a
+    /// new device, and problems that require a decision use dedicated pages.
     var showsDevicePanel: Bool {
-        guard coordinator.binding != nil else { return false }
+        guard coordinator.binding != nil, !coordinator.addingDevice else { return false }
         switch coordinator.state {
         case .ready, .disabled, .locked, .connecting, .interrupted: return true
         case .searching: return coordinator.channel != .usb || coordinator.usbProblem == nil
@@ -40,10 +40,7 @@ extension MenuModel {
     }
 
     var deviceNotice: String? {
-        if coordinator.state == .searching, coordinator.channel == .usb, coordinator.connectionMode == .usb {
-            return usbDiscovery.detail
-        }
-        return usbNotice
+        deviceBanner?.message
     }
 }
 
@@ -75,6 +72,18 @@ struct DevicePanel: View {
     private var coordinator: Coordinator { model.coordinator }
     private var enabled: Bool { coordinator.binding?.autoSync == true }
     private var name: String { coordinator.binding?.label ?? "手机" }
+    private var duplicateHint: String? {
+        guard let binding = coordinator.binding, model.hasDuplicateLabel(binding) else { return nil }
+        return MenuModel.identifierHint(binding.deviceID)
+    }
+    private var switcherFullTitle: String {
+        if let duplicateHint { return "\(name) · \(duplicateHint)" }
+        return name
+    }
+    private var switcherAccessibilityLabel: String {
+        let hint = coordinator.binding.flatMap { MenuModel.identifierHint($0.deviceID) }
+        return "切换设备，当前 \(name)" + (hint.map { "，\($0)" } ?? "")
+    }
     private var groupOpacity: Double {
         if contrast == .increased || reduceTransparency { return 1 }
         return scheme == .dark ? 0.86 : 0.92
@@ -84,9 +93,7 @@ struct DevicePanel: View {
         VStack(spacing: 0) {
             HStack(spacing: 0) {
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(name).font(.system(size: 22, weight: .semibold))
-                        .lineLimit(1).truncationMode(.tail).help(name)
-                        .accessibilityAddTraits(.isHeader)
+                    deviceSwitcher
                     connection
                     connectionMenu.padding(.top, 6)
                 }
@@ -98,12 +105,9 @@ struct DevicePanel: View {
             }
             .padding(.leading, 21).padding(.trailing, 20)
             .frame(minHeight: 118)
-            if let notice = model.deviceNotice {
-                Label(notice, systemImage: "exclamationmark.circle")
-                    .font(.system(size: 12)).foregroundStyle(Color.caution)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 20).padding(.bottom, 10)
+            if let banner = model.deviceBanner {
+                bannerRow(banner)
+                    .padding(.horizontal, 14).padding(.bottom, 9)
             }
             VStack(spacing: 0) {
                 clipboardRow
@@ -116,6 +120,82 @@ struct DevicePanel: View {
             .background(Color.panelGroup.opacity(groupOpacity), in: RoundedRectangle(cornerRadius: 15))
             .padding([.horizontal, .bottom], 11)
         }
+    }
+
+    private var deviceSwitcher: some View {
+        VStack(alignment: .leading, spacing: 1) {
+            Menu {
+                ForEach(coordinator.bindings) { device in
+                    let isActive = device.deviceID == coordinator.activeDeviceID && !coordinator.addingDevice
+                    let title = model.displayName(for: device)
+                    let annotation = model.deviceMenuAnnotation(for: device)
+                    Toggle(isOn: SwiftUI.Binding(
+                        get: { isActive },
+                        set: { _ in model.switchDevice(to: device.deviceID) }
+                    )) {
+                        if let annotation {
+                            Text(title)
+                            Text(annotation)
+                        } else {
+                            Text(title)
+                        }
+                    }
+                }
+                Divider()
+                Button("绑定新设备…", systemImage: "plus") {
+                    model.beginAddingDevice()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Text(name)
+                        .font(.system(size: 22, weight: .semibold))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(Color.detail)
+                        .layoutPriority(1)
+                }
+                .foregroundStyle(Color.ink)
+                .frame(maxWidth: 140, alignment: .leading)
+            }
+            .menuStyle(.button)
+            .buttonStyle(.plain)
+            .menuIndicator(.hidden)
+            .accessibilityLabel(switcherAccessibilityLabel)
+            .accessibilityAddTraits(.isHeader)
+            .help(switcherFullTitle)
+            if let duplicateHint {
+                Text("· " + duplicateHint)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(Color.detail)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    private func bannerRow(_ banner: DeviceBanner) -> some View {
+        HStack(spacing: 7) {
+            Image(systemName: banner.symbol)
+                .font(.system(size: 12.5, weight: .medium))
+                .foregroundStyle(banner.style == .caution ? Color.caution : Color.connectionDot)
+                .accessibilityHidden(true)
+            Text(banner.message)
+                .font(.system(size: 12))
+                .foregroundStyle(banner.style == .caution ? Color.caution : Color.detail)
+                .fixedSize(horizontal: false, vertical: true)
+            Spacer(minLength: 4)
+            if let action = banner.action {
+                Button(action.title) {
+                    model.performBannerAction(action)
+                }
+                .buttonStyle(BannerActionStyle())
+                .accessibilityLabel(banner.accessibilityActionLabel ?? action.title)
+                .fixedSize()
+            }
+        }
+        .padding(.horizontal, 6)
     }
 
     private var connection: some View {
@@ -142,21 +222,34 @@ struct DevicePanel: View {
     }
 
     private var connectionMenu: some View {
-        Menu {
-            Picker("连接方式", selection: SwiftUI.Binding(get: { coordinator.connectionMode },
-                                                         set: model.setConnectionMode)) {
+        let lockedToUSB = coordinator.binding?.supportsWireless == false
+        return Menu {
+            if lockedToUSB {
                 ForEach(ConnectionMode.allCases, id: \.self) { mode in
-                    Text(mode.title).tag(mode)
+                    Toggle(mode.title, isOn: SwiftUI.Binding(
+                        get: { mode == .usb },
+                        set: { _ in }
+                    ))
+                    .disabled(mode != .usb)
                 }
-            }
-            .pickerStyle(.inline)
-            .labelsHidden()
-            Divider()
-            Text(coordinator.connectionMode.hint)
-            if model.showWirelessOptions && (coordinator.state == .searching || coordinator.state == .interrupted) {
                 Divider()
-                Button("输入连接地址…") { model.open(.manual) }
-                Button("使用配对码…") { model.open(.pair) }
+                Text("Android 10 仅支持 USB 调试。")
+            } else {
+                Picker("连接方式", selection: SwiftUI.Binding(get: { coordinator.connectionMode },
+                                                             set: model.setConnectionMode)) {
+                    ForEach(ConnectionMode.allCases, id: \.self) { mode in
+                        Text(mode.title).tag(mode)
+                    }
+                }
+                .pickerStyle(.inline)
+                .labelsHidden()
+                Divider()
+                Text(coordinator.connectionMode.hint)
+                if model.showWirelessOptions && (coordinator.state == .searching || coordinator.state == .interrupted) {
+                    Divider()
+                    Button("输入连接地址…") { model.open(.manual) }
+                    Button("使用配对码…") { model.open(.pair) }
+                }
             }
         } label: {
             HStack(spacing: 5) {
@@ -174,7 +267,7 @@ struct DevicePanel: View {
         .fixedSize()
         .accessibilityLabel("连接方式")
         .accessibilityValue(coordinator.connectionMode.title)
-        .help(coordinator.connectionMode.hint)
+        .help(model.connectionModeHint)
     }
 
     private var clipboardRow: some View {
@@ -202,11 +295,37 @@ struct DevicePanel: View {
             }
             Toggle("剪贴板同步", isOn: SwiftUI.Binding(get: { enabled }, set: model.setAutoSync))
                 .labelsHidden().toggleStyle(.switch).controlSize(.small).tint(.blue)
-                .accessibilityLabel("剪贴板同步，" + model.clipboardStatus)
-                .accessibilityHint("从这台 Mac 向 " + name + " 同步新复制的纯文本。")
+                .accessibilityLabel("剪贴板同步，\(name)，\(model.clipboardStatus)")
+                .accessibilityHint("从这台 Mac 向 \(name) 同步新复制的纯文本。")
                 .help(coordinator.state == .ready ? model.activity.title : model.clipboardStatus)
         }
         .frame(minHeight: 61)
+    }
+}
+
+private struct BannerActionStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        BannerActionLabel(configuration: configuration)
+    }
+
+    private struct BannerActionLabel: View {
+        let configuration: ButtonStyleConfiguration
+        @Environment(\.colorScheme) private var scheme
+        @State private var hovering = false
+
+        var body: some View {
+            let opacity = scheme == .dark ? (hovering ? 0.24 : 0.16) : (hovering ? 0.18 : 0.11)
+            configuration.label
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(Color.action)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 3.5)
+                .frame(minHeight: 24)
+                .background(Color.action.opacity(opacity), in: RoundedRectangle(cornerRadius: 7))
+                .opacity(configuration.isPressed ? 0.76 : 1)
+                .contentShape(RoundedRectangle(cornerRadius: 7))
+                .onHover { hovering = $0 }
+        }
     }
 }
 

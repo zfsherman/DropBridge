@@ -1,23 +1,47 @@
 import BridgeCore
 import SwiftUI
 
+struct ConsentCopy: Equatable {
+    let channelNote: String
+    let returnNote: String?
+
+    init(proposed: BridgeCore.Binding?, addingDevice: Bool, original: BridgeCore.Binding?) {
+        if proposed?.supportsWireless == false {
+            channelNote = "此设备为 Android 10，将通过 USB 调试同步。"
+        } else {
+            channelNote = "默认优先使用 USB，拔线后会尝试通过 Wi-Fi 连接同一台手机。可在连接设置中更改。"
+        }
+        if addingDevice, let original {
+            returnNote = original.autoSync
+                ? "\(original.label) 的同步已暂停，返回后恢复。"
+                : "返回后，\(original.label) 的同步仍会保持关闭。"
+        } else {
+            returnNote = nil
+        }
+    }
+}
+
 extension ConnectionView {
     var firstConnection: some View {
         PanelBody {
-            DeviceRoute(name: name, mode: .offline).padding(.bottom, 8)
-            Heading("将 Mac 复制的文本发到手机")
-            Explanation("目前支持运行 Android 17 的 Pixel 6。请在手机的「开发者选项」中开启对应的调试方式。")
+            DeviceRoute(name: coordinator.addingDevice ? "新手机" : name, mode: .offline).padding(.bottom, 8)
+            Heading(coordinator.addingDevice ? "选择连接方式" : "将 Mac 复制的文本发到手机")
+            Explanation("支持运行 Android 10 及以上的真机（Android 10 仅支持 USB，Android 11 及以上同时支持无线调试）。请在手机的「开发者选项」中开启对应的调试方式。")
             Button(action: model.searchUSB) {
-                Label("USB 调试 · 使用数据线", systemImage: SyncChannel.usb.symbol)
+                Label(coordinator.addingDevice ? "通过 USB 连接" : "USB 调试 · 使用数据线", systemImage: SyncChannel.usb.symbol)
             }
             .buttonStyle(PanelButton(.primary)).padding(.top, 5)
             .keyboardShortcut(.defaultAction)
             Button(action: model.search) {
-                Label("无线调试 · 查找手机", systemImage: SyncChannel.wifi.symbol)
+                Label(coordinator.addingDevice ? "通过无线调试连接" : "无线调试 · 查找手机", systemImage: SyncChannel.wifi.symbol)
             }
             .buttonStyle(PanelButton(.secondary))
             addressOptions
-            Explanation("调试权限超出剪贴板范围。请只授权自己的 Mac，无线连接时请使用同一可信 Wi-Fi。")
+            if coordinator.addingDevice, let original = coordinator.binding {
+                returnHint(original: original)
+            } else {
+                Explanation("调试权限超出剪贴板范围。请只授权自己的 Mac，无线连接时请使用同一可信 Wi-Fi。")
+            }
         }
     }
 
@@ -27,6 +51,20 @@ extension ConnectionView {
             Button("使用配对码") { model.open(.pair) }
         }
         .buttonStyle(PanelButton(.link))
+    }
+
+    private func returnHint(original: BridgeCore.Binding) -> some View {
+        let note = original.autoSync
+            ? "\(original.label) 的同步已暂停，返回后恢复。"
+            : "返回后，\(original.label) 的同步仍会保持关闭。"
+        return VStack(alignment: .leading, spacing: 8) {
+            PanelRule()
+            Label(note, systemImage: "arrow.uturn.backward")
+                .font(.system(size: 12))
+                .foregroundStyle(Color.detail)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.top, 2)
     }
 
     var candidates: some View {
@@ -70,7 +108,10 @@ extension ConnectionView {
     }
 
     var consent: some View {
-        PanelBody {
+        let copy = ConsentCopy(proposed: coordinator.proposed,
+                               addingDevice: coordinator.addingDevice,
+                               original: coordinator.binding)
+        return PanelBody {
             PanelSymbol("checkmark.shield")
             Heading("允许发到 " + name + " 吗？")
             if let channel = coordinator.channel {
@@ -78,11 +119,22 @@ extension ConnectionView {
                     .foregroundStyle(Color.success).fontWeight(.semibold)
             }
             if let hint = MenuModel.identifierHint(coordinator.proposed?.deviceID) {
-                Explanation("请核对接收手机的序列号" + hint + "。")
+                Text("请核对接收手机的序列号" + hint + "。")
+                    .foregroundStyle(Color.detail).lineSpacing(4)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minHeight: 21, alignment: .leading)
             }
-            Explanation("默认优先使用 USB，拔线后会尝试通过 Wi-Fi 连接同一台手机。可在连接设置中更改。")
-            Explanation("开启后，新复制的纯文本会覆盖手机剪贴板。下次启动连上这台手机会自动继续。")
+            Explanation(copy.channelNote)
+            Explanation("开启后，Mac 新复制的纯文本会覆盖手机剪贴板。下次启动连上这台手机会自动继续。")
             Explanation("会跳过已标记的敏感内容，但未标记的验证码和密码仍可能发送。")
+            if let returnNote = copy.returnNote {
+                PanelRule()
+                Label(returnNote, systemImage: "arrow.uturn.backward")
+                    .font(.system(size: 12))
+                    .foregroundStyle(Color.detail)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             Button("开启自动同步") { model.confirm(autoSync: true) }
                 .buttonStyle(PanelButton(.primary)).padding(.top, 5)
             Button("仅记住设备，暂不开启") { model.confirm(autoSync: false) }
@@ -103,10 +155,12 @@ extension ConnectionView {
             if coordinator.delivery == .unknown {
                 Text("最近一次写入未能确认，请在恢复后重新复制。").foregroundStyle(Color.caution)
             }
-            if coordinator.binding != nil { modePicker }
+            if coordinator.binding != nil && !coordinator.addingDevice { modePicker }
             VStack(spacing: 7) {
                 recoveryActions(problem)
-                if coordinator.binding != nil {
+                if coordinator.addingDevice {
+                    Button("取消绑定", action: coordinator.cancel).buttonStyle(PanelButton(.secondary))
+                } else if coordinator.binding != nil {
                     Button("关闭自动同步") { model.setAutoSync(false) }.buttonStyle(PanelButton(.secondary))
                 }
             }

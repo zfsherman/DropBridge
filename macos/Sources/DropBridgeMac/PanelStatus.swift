@@ -49,6 +49,13 @@ extension MenuModel {
         }
     }
 
+    var connectionModeHint: String {
+        if coordinator.binding?.supportsWireless == false {
+            return "Android 10 仅支持 USB 调试。"
+        }
+        return coordinator.connectionMode.hint
+    }
+
     var menuBarTitle: String {
         "DropBridge，" + statusTitle
             + (coordinator.binding != nil ? "，连接方式为" + coordinator.connectionMode.title : "")
@@ -68,7 +75,7 @@ struct Recovery {
         case .missingAgent:
             ("缺少手机助手", "请使用包含 ClipboardAgent.jar 和校验文件的完整 DropBridge 应用包。", "shippingbox")
         case .incompatible:
-            ("手机或助手不兼容", "请使用运行 Android 17 的 Pixel 6，并检查应用包中的助手版本与校验文件。", "iphone.slash")
+            ("手机或助手不兼容", "请使用运行 Android 10 及以上的 Android 真机（暂不支持模拟器），并检查应用包中的助手版本与校验文件。", "iphone.slash")
         case .permission where clipboardDenied:
             ("Mac 未允许读取剪贴板", "请在「系统设置」中将 DropBridge 的剪贴板访问设为「始终允许」，重试后重新复制。", "lock")
         case .permission where channel == .usb:
@@ -76,7 +83,7 @@ struct Recovery {
         case .authorization where channel == .usb:
             (USBDiscovery.unauthorized.title, USBDiscovery.unauthorized.detail, "lock")
         case .identity where channel == .usb:
-            ("USB 设备不匹配", "请核对序列号并重新连接选中的手机。若需更换已绑定的设备，请先在连接设置中忘记原设备。", "iphone.slash")
+            ("USB 设备不匹配", "请核对设备或重新连接，如需绑定新设备请使用首页设备菜单或提示按钮。", "iphone.slash")
         case .notFound where channel == .usb, .network where channel == .usb, .timeout where channel == .usb:
             ("USB 连接中断", "请使用支持数据传输的线缆重新连接手机，解锁并打开「USB 调试」。", "cable.connector")
         case .permission:
@@ -84,7 +91,7 @@ struct Recovery {
         case .authorization:
             ("需要调试授权", "请在手机上打开「无线调试」，使用配对码授权这台 Mac。", "lock")
         case .identity:
-            ("接收设备不匹配", "请检查原手机的连接地址。更换接收设备前，请先在连接设置中忘记原设备。", "person.crop.circle.badge.exclamationmark")
+            ("接收设备不匹配", "请核对设备或重新连接，如需绑定新设备请使用首页设备菜单或提示按钮。", "person.crop.circle.badge.exclamationmark")
         case .invalidAddress:
             ("地址不可用", "请使用同一局域网内的 IPv4 地址和端口。连接端口和配对端口各不相同。", "wifi.exclamationmark")
         case .pairing:
